@@ -26,6 +26,8 @@ _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "t
 _PROMPT_PREAMBLE = (
     "You are being used as the active ACP agent backend for Hermes.",
     "Use ACP capabilities to complete tasks.",
+)
+_TOOL_BRIDGE_PREAMBLE = (
     "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
     "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
     "If no tool is needed, answer normally.",
@@ -249,16 +251,18 @@ def _tool_bridge_sections(tools: Any, tool_choice: Any) -> list[str]:
 
 def format_messages_as_prompt(
     messages: list[dict[str, Any]], model: str | None = None, tools: list[dict[str, Any]] | None = None,
-    tool_choice: Any = None,
+    tool_choice: Any = None, tool_bridge: bool = False,
 ) -> str:
     """Render the OpenAI conversation as one ACP prompt.
 
     Deliberately no "requested model" line: the model is applied through the ACP session, and
     a prompt-text mention makes a substituted backend model falsely self-identify as the
-    requested one. Tool schemas travel only when ``HERMES_VIBE_ACP_TOOL_BRIDGE=1``: Vibe runs
-    its own toolset and rejects the text bridge.
+    requested one. The ``<tool_call>`` contract and the tool schemas travel only when
+    ``HERMES_VIBE_ACP_TOOL_BRIDGE=1``: Vibe runs its own toolset and rejects the text bridge.
     """
-    sections: list[str] = [*_PROMPT_PREAMBLE, *_tool_bridge_sections(tools, tool_choice)]
+    sections: list[str] = [*_PROMPT_PREAMBLE]
+    if tool_bridge:
+        sections += [*_TOOL_BRIDGE_PREAMBLE, *_tool_bridge_sections(tools, tool_choice)]
     transcript: list[str] = []
     for message in (m for m in messages if isinstance(m, dict)):
         role = str(message.get("role") or "unknown").strip().lower()

@@ -69,6 +69,17 @@ _DROP_ENV_PREFIXES = ("MISTRAL_", "HERMES_", "DISCORD_", "TELEGRAM_", "SLACK_", 
 _SECRET_SUFFIXES = ("_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD", "_OAUTH", "_CLIENT_SECRET")
 
 
+def _error(message_id: Any, exc: BaseException) -> dict[str, Any]:
+    """JSON-RPC error answering a file request that was refused or failed."""
+    return {"jsonrpc": "2.0", "id": message_id, "error": {"code": -32602, "message": str(exc)}}
+
+
+def _unavailable(message_id: Any) -> dict[str, Any]:
+    """JSON-RPC error for file requests on a session that serves none (model discovery)."""
+    return {"jsonrpc": "2.0", "id": message_id,
+            "error": {"code": -32601, "message": "File-system requests are not served on this session."}}
+
+
 def _stable_launcher() -> Path:
     return Path.home() / ".local" / "bin" / "vibe-acp-clean"
 
@@ -701,12 +712,14 @@ class VibeACPClient:
             _effort_ctx.reset(token)
 
     def _complete(self, *, model: str | None, messages: Any, timeout: Any) -> Any:
-        prompt_text = wire.format_messages_as_prompt(messages or [], model=model)
+        prompt_text = wire.format_messages_as_prompt(messages or [], model=model, tool_bridge=_HONOUR_TOOL_BRIDGE)
         seconds = wire.effective_timeout(timeout)
         if self._timeout_cap is not None:
             seconds = min(seconds, self._timeout_cap)
         text, reasoning, usage = self._run_prompt(prompt_text, timeout_seconds=seconds, model=model)
-        tool_calls, cleaned_text = wire.extract_tool_calls(text)
+        # Without the bridge a ``<tool_call>`` in the reply is something the model is quoting:
+        # text to show, never a call to run.
+        tool_calls, cleaned_text = wire.extract_tool_calls(text) if _HONOUR_TOOL_BRIDGE else ([], text)
         message = SimpleNamespace(
             content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None,
             reasoning_content=reasoning or None, reasoning_details=None,
@@ -799,7 +812,7 @@ class VibeACPClient:
 
     def _stream_completion(self, *, model: Any, messages: Any, timeout: Any, effort: str):
         """A generator of OpenAI-shaped chunks for ``stream=True``."""
-        prompt_text = wire.format_messages_as_prompt(messages or [], model=model)
+        prompt_text = wire.format_messages_as_prompt(messages or [], model=model, tool_bridge=_HONOUR_TOOL_BRIDGE)
         timeout_seconds = wire.effective_timeout(timeout)
         if self._timeout_cap is not None:
             timeout_seconds = min(timeout_seconds, self._timeout_cap)
@@ -843,6 +856,9 @@ class VibeACPClient:
                         if kind == "reasoning":
                             emitted = True
                             yield wire.reasoning_chunk(piece, label_model)
+                        elif not _HONOUR_TOOL_BRIDGE:
+                            emitted = True
+                            yield wire.text_chunk(piece, label_model)
                         else:
                             buffer_text.append(piece)
                             emitted = True
