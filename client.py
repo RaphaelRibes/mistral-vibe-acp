@@ -6,9 +6,9 @@ owns the process, the JSON-RPC session, the warm pool and the retry policy.
 
 Two behaviours are deliberate and documented in the README:
 
-* **Permissions fail closed.** ``session/request_permission`` is answered ``cancelled``
-  unless ``HERMES_VIBE_ACP_PERMISSION=approve`` is set explicitly, so this provider never
-  writes files or runs commands behind Hermes' approval system by default.
+* **Permissions fail closed.** Unless ``HERMES_VIBE_ACP_PERMISSION=approve`` is set, each session
+  is switched to Vibe's ``ask`` mode (it opens in ``accept-edits``, which writes files without
+  asking) and every ``session/request_permission`` is answered ``cancelled``.
 * **The child never sees credentials.** The environment handed to ``vibe-acp`` is the
   caller's minus Python wiring, ``MISTRAL_*`` (the CLI would prefer a shell key over the
   login ``vibe --setup`` saved) and the common provider/bot secret names.
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import contextvars
 import json
 import logging
 import os
@@ -40,24 +39,17 @@ _HERE = Path(__file__).resolve().parent
 _ACP_AUTH_REQUIRED = -32000
 _COMMAND_ENV = "HERMES_VIBE_ACP_COMMAND"
 _ARGS_ENV = "HERMES_VIBE_ACP_ARGS"
-_TOOL_BRIDGE_ENV = "HERMES_VIBE_ACP_TOOL_BRIDGE"
 
 #: Keep a started process this long after its last call; 0 disables pooling.
 _WARM_IDLE_SECONDS = float(os.getenv("HERMES_VIBE_ACP_WARM_IDLE") or 900)
 #: Idle processes kept ready; extra ones are terminated on release.
 _MAX_WARM = max(1, int(os.getenv("HERMES_VIBE_ACP_WARM_MAX") or 2))
 _POOL_ENABLED = (os.getenv("HERMES_VIBE_ACP_WARM") or "1").strip().lower() not in ("0", "false", "no", "off")
-#: Times a prompt is retried when its transport failed transiently (TLS handshake,
+#: Extra tries after the first when its transport failed transiently (TLS handshake,
 #: connection reset, timeouts). Retries stop at the first non-transient error.
 _PROMPT_RETRIES = max(1, int(os.getenv("HERMES_VIBE_ACP_RETRIES") or 4))
 #: Base seconds between retries; doubled each attempt (jittered up to 1.5x).
 _PROMPT_RETRY_BASE = float(os.getenv("HERMES_VIBE_ACP_RETRY_BASE") or 1.0)
-_HONOUR_TOOL_BRIDGE = (os.getenv(_TOOL_BRIDGE_ENV) or "").strip().lower() in {"1", "true", "yes"}
-
-# The client is shared across concurrent sessions, so the level of the call in flight rides
-# a context variable instead of an attribute on the instance.
-_effort_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("hermes_vibe_acp_effort", default="")
-
 #: Environment the child never needs and sometimes misreads.
 _DROP_ENV = frozenset({
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
@@ -65,8 +57,13 @@ _DROP_ENV = frozenset({
 })
 #: Prefixes dropped wholesale: the CLI would bill an API key, and bot/infra tokens are not its business.
 _DROP_ENV_PREFIXES = ("MISTRAL_", "HERMES_", "DISCORD_", "TELEGRAM_", "SLACK_", "WHATSAPP_", "NOUS_")
+#: The one ``HERMES_*`` name the launcher script itself reads.
+_KEEP_ENV = frozenset({"HERMES_VIBE_ACP_BIN"})
 #: Secret-looking names dropped by suffix (a provider key the model call must never carry).
 _SECRET_SUFFIXES = ("_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD", "_OAUTH", "_CLIENT_SECRET")
+
+
+_EVENT_KINDS = {"agent_message_chunk": "text", "agent_thought_chunk": "reasoning"}
 
 
 def _error(message_id: Any, exc: BaseException) -> dict[str, Any]:
@@ -107,7 +104,9 @@ def child_env() -> dict[str, str]:
     env: dict[str, str] = {}
     for key, value in os.environ.items():
         upper = key.upper()
-        if upper in _DROP_ENV or upper.startswith(_DROP_ENV_PREFIXES) or upper.endswith(_SECRET_SUFFIXES):
+        if upper not in _KEEP_ENV and (
+            upper in _DROP_ENV or upper.startswith(_DROP_ENV_PREFIXES) or upper.endswith(_SECRET_SUFFIXES)
+        ):
             continue
         env[key] = value
     env.setdefault("HOME", str(Path.home()))
@@ -232,7 +231,6 @@ class VibeACPClient:
             raise RuntimeError(f"{self.label} process did not expose stdin/stdout pipes.")
         with self._active_process_lock:
             self._active_processes.add(proc)
-            self.is_closed = False
         return proc
 
     # -- JSON-RPC plumbing -------------------------------------------------
@@ -253,20 +251,23 @@ class VibeACPClient:
         return None
 
     def _handle_server_message(
-        self, msg: dict[str, Any], *, process: Any, cwd: str, text_parts: list[str] | None,
-        reasoning_parts: list[str] | None, allow_file_requests: bool = True,
+        self, msg: dict[str, Any], *, process: Any, cwd: str, on_event: Any = None,
+        allow_file_requests: bool = True,
     ) -> bool:
-        """Consume a server-to-client message; True when handled (notification or request answered)."""
+        """Consume a server-to-client message; True when handled (notification or request answered).
+
+        ``on_event(kind, text)`` receives each reply (``"text"``) and thought (``"reasoning"``) piece.
+        """
         method = msg.get("method")
         if not isinstance(method, str):
             return False
         if method == "session/update":
             update = (msg.get("params") or {}).get("update") or {}
             content = update.get("content") or {}
-            chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
-            sinks = {"agent_message_chunk": text_parts, "agent_thought_chunk": reasoning_parts}
-            if chunk_text and (sink := sinks.get(str(update.get("sessionUpdate") or "").strip())) is not None:
-                sink.append(chunk_text)
+            text = str(content.get("text") or "") if isinstance(content, dict) else ""
+            kind = _EVENT_KINDS.get(str(update.get("sessionUpdate") or "").strip())
+            if text and kind and on_event is not None:
+                on_event(kind, text)
             return True
         if process.stdin is None:
             return True
@@ -311,10 +312,11 @@ class VibeACPClient:
             wire.debug("permission request declined (HERMES_VIBE_ACP_PERMISSION unset)")
             return {"outcome": {"outcome": "cancelled"}}
         options = [option for option in (params.get("options") or []) if isinstance(option, dict)]
-        allow = next((o for o in options if str(o.get("kind") or "").startswith("allow")), None)
-        choice = allow or (options[0] if options else None)
-        if choice is None:
+        allowed = [option for option in options if str(option.get("kind") or "").startswith("allow")]
+        if not allowed:
             return {"outcome": {"outcome": "cancelled"}}
+        # Prefer the narrowest grant: never widen one approval into a saved rule.
+        choice = next((option for option in allowed if option.get("kind") == "allow_once"), allowed[0])
         wire.debug(f"permission request approved: {choice.get('optionId')!r}")
         return {"outcome": {"outcome": "selected", "optionId": choice.get("optionId")}}
 
@@ -347,6 +349,8 @@ class VibeACPClient:
         return content
 
     def _write_text_file(self, params: dict[str, Any], cwd: str) -> None:
+        if not wire.permissions_approved():
+            raise PermissionError("File writes are declined unless HERMES_VIBE_ACP_PERMISSION=approve is set.")
         path = self._within_cwd(str(params.get("path") or ""), cwd)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(params.get("content") or ""), encoding="utf-8")
@@ -354,30 +358,36 @@ class VibeACPClient:
     # -- warm process pool -------------------------------------------------
 
     def _acquire_warm(self, deadline: Any) -> wire.WarmProcess:
-        """A started process from the pool, or a fresh one; ``initialize`` runs once."""
-        now = time.monotonic()
+        """A started process from the pool, or a fresh one; ``initialize`` runs once.
+
+        Only a process started by the same command in the same directory is reused, so one
+        project's session never runs in, or reads files from, another's.
+        """
+        key = (self._command, tuple(self._args), self._acp_cwd)
         while True:
             with _POOL_LOCK:
-                warm = _POOL.pop() if _POOL else None
+                warm = next((entry for entry in reversed(_POOL) if entry.key == key), None)
+                if warm is not None:
+                    _POOL.remove(warm)
             if warm is None:
                 break
-            if warm.alive() and (now - warm.last_used) <= _WARM_IDLE_SECONDS:
+            if warm.alive() and (time.monotonic() - warm.last_used) <= _WARM_IDLE_SECONDS:
+                # Track it again, or close() could not stop a turn running on it.
+                with self._active_process_lock:
+                    self._active_processes.add(warm.proc)
                 return warm
             warm.stop()
-            with self._active_process_lock:
-                self._active_processes.discard(warm.proc)
-            now = time.monotonic()
         _ensure_reaper()
-        fresh = wire.WarmProcess(self._spawn(), self._acp_cwd)
+        fresh = wire.WarmProcess(self._spawn(), self._acp_cwd, key)
         try:
-            self._warm_request(fresh, "initialize", wire.INITIALIZE_PARAMS, deadline=deadline)
+            self._request(fresh, "initialize", wire.INITIALIZE_PARAMS, deadline=deadline)
         except Exception:
             self._discard_warm(fresh)
             raise
         return fresh
 
     def _release_warm(self, warm: wire.WarmProcess) -> None:
-        """Park a healthy process for the next call, or reap it."""
+        """Park a healthy process for the next call, making room by stopping the oldest one."""
         warm.last_used = time.monotonic()
         if not _POOL_ENABLED or not warm.alive():
             self._discard_warm(warm)
@@ -387,10 +397,11 @@ class VibeACPClient:
         with self._active_process_lock:
             self._active_processes.discard(warm.proc)
         with _POOL_LOCK:
-            if len(_POOL) < _MAX_WARM:
-                _POOL.append(warm)
-                return
-        self._discard_warm(warm)
+            _POOL.append(warm)
+            surplus = _POOL[:-_MAX_WARM]
+            del _POOL[:-_MAX_WARM]
+        for old in surplus:
+            old.stop()
 
     def _discard_warm(self, warm: wire.WarmProcess) -> None:
         self._terminate_process(warm.proc)
@@ -404,15 +415,13 @@ class VibeACPClient:
         except OSError as exc:
             raise RuntimeError(f"{self.label} stopped reading: {exc}") from exc
 
-    def _warm_request(
+    def _request(
         self, warm: wire.WarmProcess, method: str, params: dict[str, Any], *, deadline: Any,
-        text_parts: list[str] | None = None, reasoning_parts: list[str] | None = None,
-        allow_file_requests: bool = True,
+        on_event: Any = None, watch: Any = None, allow_file_requests: bool = True,
     ) -> Any:
-        """One JSON-RPC call on a warm process, pumping server messages meanwhile."""
+        """One JSON-RPC call on a warm process, answering server messages meanwhile."""
         request_id = warm.next_id()
         self._send(warm, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        watch = wire.ProgressWatch()
         while not wire.expired(deadline):
             if warm.proc.poll() is not None:
                 break
@@ -421,61 +430,16 @@ class VibeACPClient:
             except queue.Empty:
                 # A tool call runs wire-silent between its tool_call and its tool_call_update:
                 # the child is working, so it is not a stall.
-                if watch.busy():
-                    wire.touch(deadline)
-                continue
-            wire.touch(deadline)
-            if msg.get("method") == "session/update":
-                update = (msg.get("params") or {}).get("update")
-                if isinstance(update, dict):
-                    watch.note_event(str(update.get("sessionUpdate") or "").strip(), update)
-            if self._handle_server_message(
-                msg, process=warm.proc, cwd=warm.cwd, text_parts=text_parts,
-                reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
-            ) or msg.get("id") != request_id:
-                continue
-            if "error" in msg:
-                raise RuntimeError(self._request_error(method, msg.get("error") or {}))
-            return msg.get("result")
-        self._raise_exit(warm, method)
-
-    def _warm_request_stream(
-        self, warm: wire.WarmProcess, method: str, params: dict[str, Any], *, deadline: Any,
-        on_update: Any = None, watch: Any = None, allow_file_requests: bool = True,
-    ) -> Any:
-        """One JSON-RPC call that hands each ``session/update`` chunk to ``on_update`` as it arrives."""
-        request_id = warm.next_id()
-        self._send(warm, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        while not wire.expired(deadline):
-            if warm.proc.poll() is not None:
-                break
-            try:
-                msg = warm.inbox.get(timeout=0.1)
-            except queue.Empty:
-                # An open tool call explains the silence: keep the budget alive.
                 if watch is not None and watch.busy():
                     wire.touch(deadline)
                 continue
             wire.touch(deadline)
-            if msg.get("method") == "session/update" and (on_update is not None or watch is not None):
-                text_parts: list[str] = []
-                reasoning_parts: list[str] = []
-                # Let the shared handler do the shape work (permissions, fs), then read the
-                # chunk out of the message we already have.
-                self._handle_server_message(
-                    msg, process=warm.proc, cwd=warm.cwd, text_parts=text_parts,
-                    reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
-                )
-                if watch is not None:
-                    update = (msg.get("params") or {}).get("update")
-                    if isinstance(update, dict):
-                        watch.note_event(str(update.get("sessionUpdate") or "").strip(), update)
-                if (text_parts or reasoning_parts) and on_update is not None:
-                    on_update(text_parts, reasoning_parts)
-                continue
+            if watch is not None and msg.get("method") == "session/update":
+                update = (msg.get("params") or {}).get("update")
+                if isinstance(update, dict):
+                    watch.note_event(str(update.get("sessionUpdate") or "").strip(), update)
             if self._handle_server_message(
-                msg, process=warm.proc, cwd=warm.cwd, text_parts=[], reasoning_parts=[],
-                allow_file_requests=allow_file_requests,
+                msg, process=warm.proc, cwd=warm.cwd, on_event=on_event, allow_file_requests=allow_file_requests,
             ) or msg.get("id") != request_id:
                 continue
             if "error" in msg:
@@ -496,100 +460,24 @@ class VibeACPClient:
     # -- sessions ----------------------------------------------------------
 
     @contextlib.contextmanager
-    def _session(self, timeout_seconds: float, *, allow_file_requests: bool = True):
-        """Open a session on a warm process: ``initialize`` was paid once already.
+    def _session(self, deadline: Any, *, prompting: bool = True):
+        """Yield ``(session, warm process)``; the process is reused only after a clean exit.
 
-        The model choice and the thinking level are applied in that order, because selecting
-        a model resets the level to that model's default.
+        ``prompting=False`` opens a session that only reads what Vibe advertises.
         """
-        deadline = wire.ActivityDeadline(timeout_seconds)
-        effort = _effort_ctx.get()
         reusable = True
         warm = self._acquire_warm(deadline)
         try:
             try:
-                session = self._warm_request(
-                    warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
-                    deadline=deadline, allow_file_requests=allow_file_requests,
-                ) or {}
+                session = self._new_session(warm, deadline, prompting)
             except RuntimeError:
+                if self.is_closed:
+                    raise
                 # The pooled process may have died between calls; one retry on a fresh child.
                 self._discard_warm(warm)
                 warm = self._acquire_warm(deadline)
-                session = self._warm_request(
-                    warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
-                    deadline=deadline, allow_file_requests=allow_file_requests,
-                ) or {}
-            session_id = str(session.get("sessionId") or "").strip()
-            if not session_id:
-                raise RuntimeError(f"{self.label} did not return a sessionId.")
-
-            def request(method: str, params: dict[str, Any], **request_kwargs: Any) -> Any:
-                if method == "session/set_config_option" and wire.already_set(session, params):
-                    wire.debug(f"skipped no-op {params.get('configId')!r}={params.get('value')!r}")
-                    return {}
-                if effort and method == "session/prompt":
-                    self._apply_thinking(session, request, session_id, effort)
-                return self._warm_request(
-                    warm, method, params, deadline=deadline,
-                    text_parts=request_kwargs.get("text_parts"),
-                    reasoning_parts=request_kwargs.get("reasoning_parts"),
-                    allow_file_requests=allow_file_requests,
-                )
-
-            def prompt(method: str, params: dict[str, Any], **request_kwargs: Any) -> Any:
-                """``session/prompt`` retried on a fresh process when transport fails.
-
-                A mid-stream failure poisons the child it happened on, so every retry reopens
-                both the process and the session. Each retry is a fresh model call under the
-                plan, so we stop at the first error that is not transient instead of burning
-                the allowance on a bad request.
-                """
-                attempts = 0
-                delay = _PROMPT_RETRY_BASE
-                nonlocal warm, session, session_id
-                while True:
-                    attempts += 1
-                    try:
-                        return request(method, params, **request_kwargs)
-                    except BaseException as exc:
-                        if not wire.is_transient(exc):
-                            # Not a transport hiccup: repeating it only burns the plan.
-                            raise
-                        if wire.expired(deadline):
-                            # The budget itself ran out: a retry starts with nothing left.
-                            raise
-                        if attempts > _PROMPT_RETRIES:
-                            # Hermes treats any message carrying TLS cert vocabulary as a
-                            # deterministic cert failure: it never retries and benches the
-                            # provider for 600 s. The certificate is valid here, so report the
-                            # exhaustion as a retryable transport timeout, keeping the cause.
-                            text = (
-                                f"connection reset while opening the model stream after "
-                                f"{attempts} attempts (upstream TLS hostname mismatch on a "
-                                f"valid certificate for 'api.mistral.ai')"
-                            )
-                            wire.debug(f"prompt {method} gave up after {attempts} attempts: {exc}")
-                            raise RuntimeError(f"{self.label}: {text}") from exc
-                        wire.debug(
-                            f"prompt {method} attempt {attempts} failed "
-                            f"({type(exc).__name__}: {exc}); retrying on a fresh process"
-                        )
-                        self._discard_warm(warm)
-                        warm = self._acquire_warm(deadline)
-                        session = self._warm_request(
-                            warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
-                            deadline=deadline, allow_file_requests=allow_file_requests,
-                        ) or {}
-                        session_id = str(session.get("sessionId") or "").strip()
-                        if not session_id:
-                            raise RuntimeError(f"{self.label} did not return a sessionId.")
-                        if effort:
-                            self._apply_thinking(session, request, session_id, effort)
-                        time.sleep(delay * (1 + (time.monotonic() % 1) * 0.5))
-                        delay = min(delay * 2, 30.0)
-
-            yield session, prompt
+                session = self._new_session(warm, deadline, prompting)
+            yield session, warm
         except BaseException:
             # A failed or cancelled turn can leave the child mid-stream: never reuse it.
             reusable = False
@@ -600,89 +488,66 @@ class VibeACPClient:
             else:
                 self._discard_warm(warm)
 
-    @contextlib.contextmanager
-    def _stream_session(self, timeout_seconds: float, *, effort: str = "", allow_file_requests: bool = True,
-                        deadline: Any = None):
-        """Like ``_session`` but also yields the warm process, for the stream pump."""
-        deadline = deadline if deadline is not None else wire.ActivityDeadline(timeout_seconds)
-        reusable = True
-        warm = self._acquire_warm(deadline)
-        try:
-            try:
-                session = self._warm_request(
-                    warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
-                    deadline=deadline, allow_file_requests=allow_file_requests,
-                ) or {}
-            except RuntimeError:
-                self._discard_warm(warm)
-                warm = self._acquire_warm(deadline)
-                session = self._warm_request(
-                    warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
-                    deadline=deadline, allow_file_requests=allow_file_requests,
-                ) or {}
-            session_id = str(session.get("sessionId") or "").strip()
-            if not session_id:
-                raise RuntimeError(f"{self.label} did not return a sessionId.")
-            yield session, session_id, warm, deadline, effort
-        except BaseException:
-            reusable = False
-            raise
-        finally:
-            if reusable:
-                self._release_warm(warm)
-            else:
-                self._discard_warm(warm)
+    def _new_session(self, warm: wire.WarmProcess, deadline: Any, prompting: bool) -> dict[str, Any]:
+        session = self._request(
+            warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
+            deadline=deadline, allow_file_requests=prompting,
+        ) or {}
+        if not str(session.get("sessionId") or "").strip():
+            raise RuntimeError(f"{self.label} did not return a sessionId.")
+        if prompting and not wire.permissions_approved():
+            self._require_ask_mode(warm, session, deadline)
+        return session
+
+    def _require_ask_mode(self, warm: wire.WarmProcess, session: dict[str, Any], deadline: Any) -> None:
+        """Make Vibe ask before it edits or runs anything, or refuse to send the prompt.
+
+        Sessions open in ``accept-edits``, where declining permission requests is not enough:
+        file edits never raise one.
+        """
+        if "ask" not in wire.option_values(session, "mode"):
+            raise RuntimeError(
+                f"{self.label} offers no 'ask' mode, so its file edits would run without approval. "
+                f"Update Mistral Vibe, or set {wire.PERMISSION_ENV}=approve to accept that."
+            )
+        params = {"sessionId": session["sessionId"], "configId": "mode", "value": "ask"}
+        if not wire.already_set(session, params):
+            self._request(warm, "session/set_config_option", params, deadline=deadline)
 
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         """Return the models this account may select, from a short-lived session (no inference)."""
-        with self._session(timeout_seconds, allow_file_requests=False) as (session, _):
+        self.is_closed = False
+        with self._session(wire.ActivityDeadline(timeout_seconds), prompting=False) as (session, _):
             return wire.session_model_ids(session)
 
-    # -- thinking level ----------------------------------------------------
-
-    def _thinking_option(self, session: dict[str, Any]) -> dict[str, Any] | None:
-        return next(
-            (option for option in (session.get("configOptions") or [])
-             if isinstance(option, dict) and str(option.get("id") or "") == "thinking"),
-            None,
-        )
-
-    def _apply_thinking(self, session: dict[str, Any], request: Any, session_id: str, effort: str) -> None:
-        """Select ``effort`` through the agent's thinking option, if it offers one."""
-        option = self._thinking_option(session)
-        if not option or not session_id:
-            wire.debug(f"no thinking option; asked {effort!r}")
-            return
-        allowed = [str(entry.get("value") or "") for entry in (option.get("options") or []) if isinstance(entry, dict)]
-        level = wire.pick_level(effort, allowed)
-        current = str(option.get("currentValue") or option.get("current_value") or "").strip()
-        if not level or level == current:
-            wire.debug(f"asked {effort!r}; level {level!r}; current {current!r}; nothing to send")
+    def _apply_model(self, warm: wire.WarmProcess, session: dict[str, Any], model: str, deadline: Any) -> None:
+        if not self._select_model or not model or model == self.placeholder_model:
             return
         try:
-            request("session/set_config_option", {"sessionId": session_id, "configId": "thinking", "value": level})
-            wire.debug(f"asked {effort!r}; sent {level!r} (was {current!r})")
-        # Same degradation policy as the model choice: a refused level must not fail the turn.
+            selection = wire.model_selection_request(session, model, placeholder=self.placeholder_model)
+            if selection is None:
+                logger.warning("%s does not offer model %r; using the session default.", self.label, model)
+            elif not wire.already_set(session, selection[1]):
+                self._request(warm, selection[0], selection[1], deadline=deadline)
+        # Vendor ``session/new`` payload drift (a non-list ``configOptions``) raises
+        # TypeError/AttributeError in the parsers; model choice degrades to the default.
         except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
-            wire.debug(f"asked {effort!r}; sending {level!r} failed: {exc}")
-            logger.warning("%s could not apply thinking level %r: %s", self.label, level, exc)
+            logger.warning("%s model selection for %r failed; continuing with the session default: %s",
+                           self.label, model, exc)
 
-    def _apply_thinking_direct(self, warm: wire.WarmProcess, session: dict[str, Any], session_id: str,
-                               effort: str, deadline: Any) -> None:
-        """Apply the thinking level on a warm process without the request-closure indirection."""
-        option = self._thinking_option(session)
-        if not option or not session_id:
+    def _apply_thinking(self, warm: wire.WarmProcess, session: dict[str, Any], effort: str, deadline: Any) -> None:
+        """Select ``effort`` through the agent's thinking option, if it offers one."""
+        allowed = wire.option_values(session, "thinking")
+        level = wire.pick_level(effort, allowed) if effort and allowed else ""
+        if not level:
             return
-        allowed = [str(entry.get("value") or "") for entry in (option.get("options") or []) if isinstance(entry, dict)]
-        level = wire.pick_level(effort, allowed)
-        current = str(option.get("currentValue") or option.get("current_value") or "").strip()
-        if not level or level == current:
+        params = {"sessionId": session["sessionId"], "configId": "thinking", "value": level}
+        if wire.already_set(session, params):
             return
         try:
-            self._warm_request(
-                warm, "session/set_config_option",
-                {"sessionId": session_id, "configId": "thinking", "value": level}, deadline=deadline,
-            )
+            self._request(warm, "session/set_config_option", params, deadline=deadline)
+            wire.debug(f"asked {effort!r}; sent {level!r}")
+        # Same degradation policy as the model choice: a refused level must not fail the turn.
         except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
             logger.warning("%s could not apply thinking level %r: %s", self.label, level, exc)
 
@@ -690,73 +555,56 @@ class VibeACPClient:
 
     def create(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None,
-        timeout: Any = None, tools: list[dict[str, Any]] | None = None, tool_choice: Any = None,
-        stream: bool = False, reasoning_effort: Any = None, extra_body: Any = None, **_: Any,
+        timeout: Any = None, stream: bool = False, reasoning_effort: Any = None, extra_body: Any = None, **_: Any,
     ) -> Any:
-        """One model call, streamed or not, as the OpenAI client shape Hermes expects."""
-        effort = wire.requested_effort(reasoning_effort, extra_body)
-        wire.debug(f"arrived: reasoning_effort={reasoning_effort!r} extra_body={extra_body!r} effort={effort!r}")
-        if not _HONOUR_TOOL_BRIDGE:
-            # Vibe runs its own tools and rejects the text-block bridge Hermes renders: a reply
-            # containing <tool_call>{...}</tool_call> answers `unsupported top-level tool
-            # "tool_call"`, so the model is told about tools it cannot call and then reports
-            # missing permissions. Forward no schemas; Vibe's native toolset does the work.
-            tools, tool_choice = None, None
-        if stream:
-            return self._stream_completion(model=model, messages=messages, timeout=timeout, effort=effort)
-        # The non-stream path reads the level from this context variable inside ``_session``.
-        token = _effort_ctx.set(effort)
-        try:
-            return self._complete(model=model, messages=messages, timeout=timeout)
-        finally:
-            _effort_ctx.reset(token)
+        """One model call, streamed or not, as the OpenAI client shape Hermes expects.
 
-    def _complete(self, *, model: str | None, messages: Any, timeout: Any) -> Any:
-        prompt_text = wire.format_messages_as_prompt(messages or [], model=model, tool_bridge=_HONOUR_TOOL_BRIDGE)
-        seconds = wire.effective_timeout(timeout)
-        if self._timeout_cap is not None:
-            seconds = min(seconds, self._timeout_cap)
-        text, reasoning, usage = self._run_prompt(prompt_text, timeout_seconds=seconds, model=model)
-        # Without the bridge a ``<tool_call>`` in the reply is something the model is quoting:
-        # text to show, never a call to run.
-        tool_calls, cleaned_text = wire.extract_tool_calls(text) if _HONOUR_TOOL_BRIDGE else ([], text)
+        Hermes' ``tools`` are ignored on purpose: Vibe runs its own toolset and has no way to
+        call back into another one.
+        """
+        effort = wire.requested_effort(reasoning_effort, extra_body)
+        wire.debug(f"arrived: model={model!r} stream={stream!r} effort={effort!r}")
+        events = self._turn(model=str(model or "").strip(), messages=messages, timeout=timeout, effort=effort,
+                            replayable=not stream)
+        label_model = model or self.placeholder_model
+        return self._chunks(events, label_model) if stream else self._completion(events, label_model)
+
+    @staticmethod
+    def _chunks(events: Any, model: str):
+        """OpenAI-shaped chunks for ``stream=True``."""
+        usage = None
+        for kind, piece in events:
+            if kind == "text":
+                yield wire.text_chunk(piece, model)
+            elif kind == "usage":
+                usage = piece
+            else:
+                # A keepalive is an empty reasoning delta: it only stamps liveness.
+                yield wire.reasoning_chunk(piece, model)
+        yield wire.text_chunk("", model, finish_reason="stop")
+        yield wire.usage_chunk(model, usage)
+
+    @staticmethod
+    def _completion(events: Any, model: str) -> Any:
+        """The same turn collected into one response."""
+        parts: dict[str, list[str]] = {"text": [], "reasoning": []}
+        usage = None
+        for kind, piece in events:
+            if kind == "restart":
+                parts = {"text": [], "reasoning": []}
+            elif kind == "usage":
+                usage = piece
+            elif kind in parts:
+                parts[kind].append(piece)
+        reasoning = "".join(parts["reasoning"]) or None
         message = SimpleNamespace(
-            content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None,
-            reasoning_content=reasoning or None, reasoning_details=None,
+            content="".join(parts["text"]), tool_calls=[], reasoning=reasoning,
+            reasoning_content=reasoning, reasoning_details=None,
         )
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
-            usage=wire.usage_namespace(usage),
-            model=model or self.placeholder_model,
+            choices=[SimpleNamespace(message=message, finish_reason="stop")],
+            usage=wire.usage_namespace(usage), model=model,
         )
-
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str, Any]:
-        """Send one prompt, accumulating text, reasoning and the per-turn usage block."""
-        requested_model = str(model or "").strip()
-        with self._session(timeout_seconds) as (session, request):
-            session_id = str(session.get("sessionId") or "").strip()
-            if self._select_model and requested_model and requested_model != self.placeholder_model:
-                try:
-                    selection = wire.model_selection_request(
-                        session, requested_model, placeholder=self.placeholder_model)
-                    if selection is not None:
-                        request(*selection)
-                    else:
-                        logger.warning("%s does not offer model %r; using the session default.", self.label, requested_model)
-                # Vendor ``session/new`` payload drift (a non-list ``configOptions``) raises
-                # TypeError/AttributeError in the parsers; model choice degrades to the default.
-                except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
-                    logger.warning("%s model selection for %r failed; continuing with the session default: %s",
-                                   self.label, requested_model, exc)
-            text_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            result = request(
-                "session/prompt",
-                {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]},
-                text_parts=text_parts, reasoning_parts=reasoning_parts,
-            )
-            usage = result.get("usage") if isinstance(result, dict) else None
-            return "".join(text_parts), "".join(reasoning_parts), usage
 
     # -- streaming ---------------------------------------------------------
 
@@ -764,12 +612,6 @@ class VibeACPClient:
         """Yield ``("text"|"reasoning", piece)`` or ``("keepalive", "")`` tuples as they land."""
         sink: list[tuple[str, str]] = []
         params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]}
-
-        def on_update(text_parts: list[str], reasoning_parts: list[str]) -> None:
-            for piece in reasoning_parts:
-                sink.append(("reasoning", piece))
-            for piece in text_parts:
-                sink.append(("text", piece))
 
         # The pump blocks while it waits; drain ``sink`` between messages by driving the
         # request from a worker thread so the caller can yield as chunks land.
@@ -779,9 +621,9 @@ class VibeACPClient:
 
         def run() -> None:
             try:
-                result["value"] = self._warm_request_stream(
+                result["value"] = self._request(
                     warm, "session/prompt", params, deadline=deadline,
-                    on_update=lambda t, r: on_update(t, r), watch=watch,
+                    on_event=lambda kind, text: sink.append((kind, text)), watch=watch,
                 )
             except BaseException as exc:  # noqa: BLE001 - transported to the caller
                 error["value"] = exc
@@ -810,97 +652,43 @@ class VibeACPClient:
         response = result.get("value")
         yield ("usage", response.get("usage") if isinstance(response, dict) else None)
 
-    def _stream_completion(self, *, model: Any, messages: Any, timeout: Any, effort: str):
-        """A generator of OpenAI-shaped chunks for ``stream=True``."""
-        prompt_text = wire.format_messages_as_prompt(messages or [], model=model, tool_bridge=_HONOUR_TOOL_BRIDGE)
-        timeout_seconds = wire.effective_timeout(timeout)
+    def _turn(self, *, model: str, messages: Any, timeout: Any, effort: str, replayable: bool):
+        """Yield the events of one turn, retrying transient transport failures on a fresh process.
+
+        Every retry is a new model call under the plan, so an error that is not transient is
+        raised at once. A streamed turn is not retried once output was shown; a collected one
+        (``replayable``) starts over after a ``("restart", "")`` event.
+        """
+        self.is_closed = False
+        prompt_text = wire.format_messages_as_prompt(messages or [])
+        seconds = wire.effective_timeout(timeout)
         if self._timeout_cap is not None:
-            timeout_seconds = min(timeout_seconds, self._timeout_cap)
-        requested_model = str(model or "").strip()
-        label_model = model or self.placeholder_model
-        wire.debug(f"stream start: model={requested_model!r} effort={effort!r}")
-        # One budget for the whole turn: every retry below reuses this deadline so the attempts
-        # share the cap instead of each getting a fresh one.
-        deadline = wire.ActivityDeadline(timeout_seconds)
+            seconds = min(seconds, self._timeout_cap)
+        # One budget for the whole turn: the attempts share the cap instead of each getting a
+        # fresh one.
+        deadline = wire.ActivityDeadline(seconds)
         attempts = 0
         delay = _PROMPT_RETRY_BASE
         while True:
             attempts += 1
             emitted = False
-            buffer_text: list[str] = []
-            emitted_text: list[str] = []
-            turn_usage: Any = None
             try:
-                with self._stream_session(timeout_seconds, effort=effort, deadline=deadline) as (
-                        session, session_id, warm, _live, live_effort):
-                    if requested_model and requested_model != self.placeholder_model:
-                        try:
-                            selection = wire.model_selection_request(
-                                session, requested_model, placeholder=self.placeholder_model)
-                            if selection is not None and not wire.already_set(session, selection[1]):
-                                self._warm_request(warm, selection[0], selection[1], deadline=deadline)
-                        except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
-                            logger.warning("%s model selection for %r failed; continuing with the session default: %s",
-                                           self.label, requested_model, exc)
-                    if live_effort:
-                        self._apply_thinking_direct(warm, session, session_id, live_effort, deadline)
-                    for kind, piece in self._iter_prompt_stream(warm, session_id, prompt_text, deadline):
-                        if kind == "keepalive":
-                            # Liveness only: emitted stays False so a real failure before the
-                            # first chunk can still be retried.
-                            yield wire.reasoning_chunk("", label_model)
-                            continue
-                        if kind == "usage":
-                            turn_usage = piece
-                            continue
-                        if kind == "reasoning":
-                            emitted = True
-                            yield wire.reasoning_chunk(piece, label_model)
-                        elif not _HONOUR_TOOL_BRIDGE:
-                            emitted = True
-                            yield wire.text_chunk(piece, label_model)
-                        else:
-                            buffer_text.append(piece)
-                            emitted = True
-                            # Hold back anything that could open a tool-call block so raw
-                            # JSON never reaches the display; emit the safe prefix only.
-                            safe, keep = wire.split_safe_text("".join(buffer_text))
-                            if safe:
-                                buffer_text[:] = [keep]
-                                emitted_text.append(safe)
-                                yield wire.text_chunk(safe, label_model)
-                # Producer finished: reconcile with the non-stream path exactly, so the
-                # assembled content equals what a non-streaming call would have returned.
-                tool_calls, cleaned = wire.extract_tool_calls("".join(buffer_text))
-                shown = "".join(emitted_text)
-                remainder = cleaned[len(shown):] if cleaned.startswith(shown) else cleaned
-                if remainder:
-                    yield wire.text_chunk(remainder, label_model)
-                if tool_calls:
-                    yield wire.tool_calls_chunk(tool_calls, label_model, finish_reason="tool_calls")
-                else:
-                    yield wire.text_chunk("", label_model, finish_reason="stop")
-                yield wire.usage_chunk(label_model, turn_usage)
+                with self._session(deadline) as (session, warm):
+                    # In this order: selecting a model resets the level to that model's default.
+                    self._apply_model(warm, session, model, deadline)
+                    self._apply_thinking(warm, session, effort, deadline)
+                    for kind, piece in self._iter_prompt_stream(warm, session["sessionId"], prompt_text, deadline):
+                        emitted = emitted or kind in ("text", "reasoning")
+                        yield kind, piece
                 return
-            except BaseException as exc:  # noqa: BLE001
-                if not wire.is_transient(exc):
-                    raise
-                if emitted:
-                    # Mid-stream: cannot replay without duplicating output already shown.
-                    raise
-                if wire.expired(deadline):
-                    # Out of budget, not a transport hiccup: every later attempt would inherit
-                    # the same expired cap and fail at once, so surface the timeout.
-                    wire.debug(f"stream attempt {attempts} ended on the spent budget: {exc}")
+            except Exception as exc:
+                shown = emitted and not replayable
+                if self.is_closed or shown or wire.expired(deadline) or not wire.is_transient(exc):
                     raise
                 if attempts > _PROMPT_RETRIES:
-                    text = (
-                        f"connection reset while opening the model stream after "
-                        f"{attempts} attempts (upstream TLS hostname mismatch on a "
-                        f"valid certificate for 'api.mistral.ai')"
-                    )
-                    wire.debug(f"stream gave up after {attempts} attempts: {exc}")
-                    raise RuntimeError(f"{self.label}: {text}") from exc
-                wire.debug(f"stream attempt {attempts} failed before first chunk ({type(exc).__name__}: {exc}); retrying")
-                time.sleep(delay * (1 + (time.monotonic() % 1) * 0.5))
-                delay = min(delay * 2, 30.0)
+                    raise RuntimeError(f"{self.label}: {wire.exhausted_message(attempts, exc)}") from exc
+                wire.debug(f"attempt {attempts} failed ({type(exc).__name__}: {exc}); retrying")
+            if emitted:
+                yield "restart", ""
+            time.sleep(delay * (1 + (time.monotonic() % 1) * 0.5))
+            delay = min(delay * 2, 30.0)

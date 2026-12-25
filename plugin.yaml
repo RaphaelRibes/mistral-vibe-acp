@@ -10,8 +10,8 @@ description: >-
   external-process provider. The model call is made by the official Vibe client under the
   account signed in with `vibe --setup`, so usage draws the signed-in plan's Vibe allowance
   rather than API credits; Mistral does not guarantee that coverage and it may bill as
-  pay-as-you-go. No API key is involved and no credential file is read. Permission requests
-  from the CLI are declined unless HERMES_VIBE_ACP_PERMISSION=approve is set explicitly.
+  pay-as-you-go. No API key is involved and no credential file is read. Vibe is put in its ask
+  mode and its edits and commands are declined unless HERMES_VIBE_ACP_PERMISSION=approve is set.
   Requires a separately installed `vibe-acp` on PATH and plugins.isolation: in_process.
 requires_hermes: ">=1.1.1"
 platforms: [linux, macos]

@@ -67,7 +67,7 @@ Two gaps had to be closed for the control to work at all:
 
 Precedence, highest first:
 
-1. `HERMES_VIBE_ACP_THINKING` (per-shell override, e.g. `set -gx HERMES_VIBE_ACP_THINKING max`)
+1. `HERMES_VIBE_ACP_THINKING` (an override for every call)
 2. the request's own effort (`reasoning_effort`, or `extra_body.reasoning.*`, which is what
    `--reasoning` and the per-model override produce)
 3. Vibe's own default
@@ -82,41 +82,46 @@ the model does not offer is clamped down to the nearest weaker one it does offer
 
 ## Permissions fail closed
 
-Vibe runs its own toolset: its edits, shell commands and file writes never pass through
-Hermes' approval system. The plugin does not paper over that.
+Vibe runs its own toolset: its edits and shell commands never pass through Hermes' approval
+system, and Hermes' own tools are not available through this provider.
 
-`session/request_permission` is answered **`cancelled` by default**. Vibe therefore cannot
-write files or run commands through the session unless you opt in explicitly:
+By default the plugin therefore switches every session to Vibe's `ask` mode, in which edits and
+commands need approval, and declines each request. Reading files and commands Vibe itself
+classes as read-only, such as `ls`, still run. A Vibe build without an `ask` mode is refused
+before any prompt is sent. "Always allow" rules you saved in Vibe yourself still apply.
+
+To let Vibe edit files and run commands, add this line to `~/.hermes/.env` and restart Hermes:
 
 ```
-set -gx HERMES_VIBE_ACP_PERMISSION approve
+HERMES_VIBE_ACP_PERMISSION=approve
 ```
 
-With `approve`, each request is answered with the first `allow` option the agent offers. That
-is a deliberate, per-shell, documented decision by the operator, and it is off by default so a
-catalog install, a cron run or a gateway session never auto-approves anything. If you want
-Hermes-owned approvals and tools instead, use a provider that does not hand the agent its own
-toolset.
+**This approves every request without asking you, in every chat, cron job and messaging session
+that uses this provider.** Sessions then stay in Vibe's default `accept-edits` mode and each
+request gets a one-time approval. If you want Hermes' approvals and tools instead, use a
+provider that leaves the tools to Hermes.
 
 ## What leaves the machine, and what is written
 
-* Prompts, tool schemas Vibe advertises and tool results go from the `vibe-acp` child to
-  Mistral's API under your signed-in account. Nothing else in Hermes is contacted by this
+* Prompts, the schemas of Vibe's own tools and their results (including files it reads) go from
+  the `vibe-acp` child to Mistral's API under your signed-in account. Nothing else in Hermes is contacted by this
   plugin: no telemetry, no usage reporting, no update check.
 * The child environment is your process environment minus Python wiring (`PYTHONPATH`,
   `PYTHONHOME`, `VIRTUAL_ENV`, `CONDA_PREFIX`), every `MISTRAL_*` variable (the CLI prefers a
   shell API key over the login you saved, which would bill the API allowance instead), every
-  `HERMES_*`, `DISCORD_*`, `TELEGRAM_*`, `SLACK_*`, `WHATSAPP_*` and `NOUS_*` variable, and
-  any name ending in `_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_OAUTH` or
+  `HERMES_*` variable except `HERMES_VIBE_ACP_BIN`, every `DISCORD_*`, `TELEGRAM_*`, `SLACK_*`,
+  `WHATSAPP_*` and `NOUS_*` variable, and any name ending in `_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_OAUTH` or
   `_CLIENT_SECRET`. `bin/vibe-acp-clean` repeats the Python and Mistral stripping as a second
   line of defence.
-* The plugin writes nothing except its own ACP traffic. Vibe keeps its own session files under
+* The plugin writes no files of its own, except the debug trace when `HERMES_VIBE_ACP_DEBUG` names
+  one. Vibe keeps its own session files under
   its own configuration directory, exactly as when you run it by hand.
 * ACP file-system requests from the child are served only for paths inside the session working
-  directory (anything else is refused), and only for the session that is running.
+  directory (anything else is refused). Writes also need the approval setting above. Vibe's own
+  read tools are not limited to that directory by this plugin.
 * Up to `HERMES_VIBE_ACP_WARM_MAX` (default 2) `vibe-acp` processes stay warm for
-  `HERMES_VIBE_ACP_WARM_IDLE` seconds (default 900) after their last call. They are terminated
-  on idle, on process exit, and when `HERMES_VIBE_ACP_WARM=0`.
+  `HERMES_VIBE_ACP_WARM_IDLE` seconds (default 900) after their last call, and are reused only
+  for the same directory. They are terminated on idle, on process exit, and when `HERMES_VIBE_ACP_WARM=0`.
 
 ## Configuration
 
@@ -132,13 +137,12 @@ All knobs are environment variables; unset ones keep the documented default.
 | `HERMES_VIBE_ACP_WARM` | `1` | `0` disables the warm process pool |
 | `HERMES_VIBE_ACP_WARM_MAX` | `2` | Idle processes kept ready |
 | `HERMES_VIBE_ACP_WARM_IDLE` | `900` | Seconds a warm process is kept |
-| `HERMES_VIBE_ACP_RETRIES` | `4` | Attempts on a transient transport failure |
+| `HERMES_VIBE_ACP_RETRIES` | `4` | Extra tries after a transient transport failure |
 | `HERMES_VIBE_ACP_RETRY_BASE` | `1.0` | Base delay between attempts (doubled, jittered) |
 | `HERMES_VIBE_ACP_HEARTBEAT` | `12` | Stream keepalive while a tool call is open |
 | `HERMES_VIBE_ACP_IDLE` | `300` | Wire silence tolerated with no tool call open |
 | `HERMES_VIBE_ACP_MAX` | `2700` | Hard wall clock for one prompt |
 | `HERMES_VIBE_ACP_DEBUG` | unset | Append protocol traces to this file |
-| `HERMES_VIBE_ACP_TOOL_BRIDGE` | `0` | Debugging only: render Hermes tool schemas into the prompt |
 
 ## How it works
 
@@ -146,7 +150,7 @@ All knobs are environment variables; unset ones keep the documented default.
 identity, aliases, fallback models, and the two hooks Hermes needs (`build_api_kwargs_extras`
 for the thinking level, `create_client` for the transport). `client.py` owns the process,
 the JSON-RPC session, the warm pool, streaming and the permission policy; `protocol.py` holds
-prompt shaping, tool-call parsing, model selection, deadlines and chunk building. Only public
+prompt shaping, model selection, deadlines and chunk building. Only public
 `hermes_sdk` modules are imported, so a Hermes release cannot move a helper out from under it.
 
 Streaming is real: chunks are yielded from `session/update` notifications as the model
@@ -157,7 +161,17 @@ Requests retried after a transient transport failure get a fresh process and a f
 because a mid-stream failure poisons the child it happened on. A non-transient error is raised
 immediately: a retry would only repeat it and spend the plan's allowance.
 
+## Limits
+
+* Images are not sent: only the text of a message reaches Vibe.
+* Vibe's tool activity is not shown in the chat, only its text and reasoning.
+* Every turn opens a new Vibe session with the conversation as text, so Vibe does not remember
+  the output of tools it ran in earlier turns.
+
 ## Verification
+
+`python -m unittest discover tests` runs the client against a fake `vibe-acp` (Python 3.11+, no
+Hermes, no Vibe, no network).
 
 The package passes, on Hermes 1.1.1:
 

@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import queue
-import re
 import threading
 import time
 from types import SimpleNamespace
@@ -26,11 +25,6 @@ _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "t
 _PROMPT_PREAMBLE = (
     "You are being used as the active ACP agent backend for Hermes.",
     "Use ACP capabilities to complete tasks.",
-)
-_TOOL_BRIDGE_PREAMBLE = (
-    "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
-    "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
-    "If no tool is needed, answer normally.",
 )
 INITIALIZE_PARAMS = {
     "protocolVersion": 1,
@@ -149,6 +143,18 @@ def is_transient(exc: BaseException) -> bool:
     return any(marker in text for marker in TRANSIENT_MARKERS)
 
 
+def exhausted_message(attempts: int, exc: BaseException) -> str:
+    """What to report once the retries are spent: the real cause, worded as a connection failure.
+
+    Hermes reads certificate wording as a permanent local fault and benches the provider for ten
+    minutes, which is wrong for a handshake that broke on the way, so that wording is paraphrased.
+    """
+    cause = str(exc)
+    if "certificate" in cause.lower():
+        cause = "the TLS handshake with Mistral failed"
+    return f"connection error after {attempts} attempts: {cause}"
+
+
 def effective_timeout(timeout: Any) -> float:
     """Normalise a float or httpx.Timeout-like object to wall-clock seconds (largest wins)."""
     if isinstance(timeout, (int, float)):
@@ -185,32 +191,7 @@ def usage_namespace(usage: Any) -> SimpleNamespace:
     )
 
 
-# -- prompt shaping and tool-call parsing -------------------------------------------------
-
-# The streaming path must never show raw tool-call JSON: hold back from the first
-# ``<tool_call`` (and any prefix of it that could still become one).
-_TOOL_BLOCK_OPEN = "<tool_call"
-_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
-_TOOL_CALL_JSON_RE = re.compile(
-    r"\{\s*\"id\"\s*:\s*\"[^\"]+\"\s*,\s*\"type\"\s*:\s*\"function\"\s*,\s*\"function\"\s*:\s*\{.*?\}\s*\}",
-    re.DOTALL,
-)
-_TOOL_CALL_CONTRACT = (
-    "Available tools (OpenAI function schema). "
-    "When using a tool, emit ONLY <tool_call>{...}</tool_call> with one JSON object "
-    "containing id/type/function{name,arguments}. arguments must be a JSON string."
-)
-
-
-def split_safe_text(text: str) -> tuple[str, str]:
-    """``(safe, keep)``: text safe to display now, and the tail to hold back."""
-    index = text.find(_TOOL_BLOCK_OPEN)
-    if index != -1:
-        return text[:index], text[index:]
-    for size in range(min(len(_TOOL_BLOCK_OPEN) - 1, len(text)), 0, -1):
-        if _TOOL_BLOCK_OPEN.startswith(text[-size:]):
-            return text[:-size], text[-size:]
-    return text, ""
+# -- prompt shaping ------------------------------------------------------------------------
 
 
 def _render_message_content(content: Any) -> str:
@@ -227,42 +208,14 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
-def _tool_specs(tools: Any) -> list[dict[str, Any]]:
-    """Flatten OpenAI ``tools`` into ``{name, description, parameters}``; malformed entries are skipped."""
-    specs: list[dict[str, Any]] = []
-    for tool in tools or []:
-        fn = tool.get("function") if isinstance(tool, dict) else None
-        name = fn.get("name") if isinstance(fn, dict) else None
-        if isinstance(name, str) and name.strip():
-            specs.append({"name": name.strip(), "description": fn.get("description", ""),
-                          "parameters": fn.get("parameters", {})})
-    return specs
-
-
-def _tool_bridge_sections(tools: Any, tool_choice: Any) -> list[str]:
-    """Prompt sections carrying forwarded tool schemas + choice hint (debugging only)."""
-    sections: list[str] = []
-    if specs := _tool_specs(tools):
-        sections.append(_TOOL_CALL_CONTRACT + "\n" + json.dumps(specs, ensure_ascii=False))
-    if tool_choice is not None:
-        sections.append(f"Tool choice hint: {json.dumps(tool_choice, ensure_ascii=False)}")
-    return sections
-
-
-def format_messages_as_prompt(
-    messages: list[dict[str, Any]], model: str | None = None, tools: list[dict[str, Any]] | None = None,
-    tool_choice: Any = None, tool_bridge: bool = False,
-) -> str:
+def format_messages_as_prompt(messages: list[dict[str, Any]]) -> str:
     """Render the OpenAI conversation as one ACP prompt.
 
     Deliberately no "requested model" line: the model is applied through the ACP session, and
     a prompt-text mention makes a substituted backend model falsely self-identify as the
-    requested one. The ``<tool_call>`` contract and the tool schemas travel only when
-    ``HERMES_VIBE_ACP_TOOL_BRIDGE=1``: Vibe runs its own toolset and rejects the text bridge.
+    requested one.
     """
     sections: list[str] = [*_PROMPT_PREAMBLE]
-    if tool_bridge:
-        sections += [*_TOOL_BRIDGE_PREAMBLE, *_tool_bridge_sections(tools, tool_choice)]
     transcript: list[str] = []
     for message in (m for m in messages if isinstance(m, dict)):
         role = str(message.get("role") or "unknown").strip().lower()
@@ -274,75 +227,13 @@ def format_messages_as_prompt(
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
 
 
-def _tool_call(*, call_id: str, name: str, arguments: str) -> SimpleNamespace:
-    return SimpleNamespace(id=call_id, type="function", function=SimpleNamespace(name=name, arguments=arguments))
-
-
-def _parse_tool_call(raw_json: str, ordinal: int) -> SimpleNamespace | None:
-    """One ``<tool_call>`` JSON body to a tool call, or None when malformed."""
-    try:
-        obj = json.loads(raw_json)
-    except Exception:
-        return None
-    fn = obj.get("function") if isinstance(obj, dict) else None
-    name = fn.get("name") if isinstance(fn, dict) else None
-    if not isinstance(name, str) or not name.strip():
-        return None
-    arguments = fn.get("arguments", "{}")
-    if not isinstance(arguments, str):
-        arguments = json.dumps(arguments, ensure_ascii=False)
-    call_id = obj.get("id")
-    if not isinstance(call_id, str) or not call_id.strip():
-        call_id = f"acp_call_{ordinal}"
-    return _tool_call(call_id=call_id, name=name.strip(), arguments=arguments)
-
-
-def extract_tool_calls(text: str) -> tuple[list[SimpleNamespace], str]:
-    """Pull ``<tool_call>`` blocks out of a reply to ``(tool_calls, cleaned_text)``.
-
-    The bare-JSON fallback runs only when no XML block parsed, and consumed blocks are removed
-    so the assistant message never shows raw JSON.
-    """
-    if not isinstance(text, str) or not text.strip():
-        return [], ""
-    extracted: list[SimpleNamespace] = []
-    spans: list[tuple[int, int]] = []
-    for pattern, group in ((_TOOL_CALL_BLOCK_RE, 1), (_TOOL_CALL_JSON_RE, 0)):
-        for match in pattern.finditer(text):
-            call = _parse_tool_call(match.group(group), len(extracted) + 1)
-            if call is not None:
-                extracted.append(call)
-            spans.append((match.start(), match.end()))
-        if extracted:
-            break
-    if not spans:
-        return extracted, text.strip()
-    spans.sort()
-    merged: list[tuple[int, int]] = []
-    for start, end in spans:
-        if not merged or start > merged[-1][1]:
-            merged.append((start, end))
-        else:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-    parts: list[str] = []
-    cursor = 0
-    for start, end in merged:
-        if cursor < start:
-            parts.append(text[cursor:start])
-        cursor = max(cursor, end)
-    if cursor < len(text):
-        parts.append(text[cursor:])
-    cleaned = "\n".join(part.strip() for part in parts if part and part.strip()).strip()
-    return extracted, cleaned
-
-
 # -- chunk builders -----------------------------------------------------------------------
 
 
-def _delta(*, content: Any = None, reasoning: Any = None, tool_calls: Any = None, finish_reason: Any = None):
+def _delta(*, content: Any = None, reasoning: Any = None, finish_reason: Any = None):
     return SimpleNamespace(
         choices=[SimpleNamespace(index=0, delta=SimpleNamespace(
-            role="assistant", content=content, tool_calls=tool_calls,
+            role="assistant", content=content, tool_calls=None,
             reasoning_content=reasoning, reasoning=reasoning,
             refusal=None, model_extra=None,
         ), finish_reason=finish_reason)],
@@ -358,20 +249,6 @@ def text_chunk(text: str, model: Any, finish_reason: Any = None):
 
 def reasoning_chunk(text: str, model: Any):
     chunk = _delta(reasoning=text)
-    chunk.model = model or ""
-    return chunk
-
-
-def tool_calls_chunk(tool_calls: Any, model: Any, finish_reason: Any = "tool_calls"):
-    deltas = [
-        SimpleNamespace(
-            index=index, id=getattr(call, "id", None), type=getattr(call, "type", "function"),
-            function=SimpleNamespace(name=getattr(call.function, "name", None),
-                                     arguments=getattr(call.function, "arguments", None)),
-        )
-        for index, call in enumerate(tool_calls)
-    ]
-    chunk = _delta(tool_calls=deltas, finish_reason=finish_reason)
     chunk.model = model or ""
     return chunk
 
@@ -396,6 +273,14 @@ def _enabled_ids(entries: Any, key: str) -> list[str]:
             seen.add(value)
             result.append(value)
     return result
+
+
+def option_values(session: dict[str, Any], option_id: str) -> list[str]:
+    """The values ``session/new`` offers for one config option; empty when it has no such option."""
+    for option in session.get("configOptions") or []:
+        if isinstance(option, dict) and option.get("id") == option_id:
+            return _enabled_ids(option.get("options"), "value")
+    return []
 
 
 def _model_option(session: dict[str, Any]) -> dict[str, Any] | None:
@@ -535,9 +420,11 @@ class WarmProcess:
     process leaves nothing behind for the next session to read.
     """
 
-    def __init__(self, proc: Any, cwd: str) -> None:
+    def __init__(self, proc: Any, cwd: str, key: tuple) -> None:
         self.proc = proc
         self.cwd = cwd
+        #: Command, arguments and directory it was started with; only an equal request reuses it.
+        self.key = key
         self.last_used = time.monotonic()
         self.inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=40)

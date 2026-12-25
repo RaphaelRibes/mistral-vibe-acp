@@ -60,14 +60,13 @@ _MODELS = (
 # low/medium/high, glm = low/high/max, deepseek = none/low/high/max), so Hermes may offer an
 # effort for them instead of hiding it.
 _MODEL_CAPS: dict[str, dict[str, Any]] = {
-    # 1,048,576 comes from Vibe's own generation config for mistral-large-4-0.
+    # Windows from Vibe's own model catalog (max_context_length), read on 2026-12-25.
     "mistral-large-4-0": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    # Conservative bounds; raise them if Vibe reports larger windows for these aliases.
-    "mistral-5-0-flash": {"context_window": 131_072, "supports_tools": True, "supports_reasoning": True},
-    "mistral-5-0-nano": {"context_window": 131_072, "supports_tools": True, "supports_reasoning": True},
-    "zai-glm-5-3": {"context_window": 131_072, "supports_tools": True, "supports_reasoning": True},
-    "zai-glm-5-3-flash": {"context_window": 131_072, "supports_tools": True, "supports_reasoning": True},
-    "deepseek-v4-1-flash-1017": {"context_window": 131_072, "supports_tools": True, "supports_reasoning": True},
+    "mistral-5-0-flash": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
+    "mistral-5-0-nano": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
+    "zai-glm-5-3": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
+    "zai-glm-5-3-flash": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
+    "deepseek-v4-1-flash-1017": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
 }
 
 _FETCH_TTL_SECONDS = 600.0
