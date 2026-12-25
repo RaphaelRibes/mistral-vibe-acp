@@ -1,0 +1,25 @@
+manifest_version: 2
+name: mistral-vibe-acp
+kind: model-provider
+version: 0.2.0
+author: raphael
+license: MIT
+homepage: https://github.com/RaphaelRibes/mistral-vibe-acp
+description: >-
+  Mistral models through Mistral's own Vibe agent over ACP (vibe-acp), as an
+  external-process provider. The model call is made by the official Vibe client under the
+  account signed in with `vibe --setup`, so usage draws the signed-in plan's Vibe allowance
+  rather than API credits; Mistral does not guarantee that coverage and it may bill as
+  pay-as-you-go. No API key is involved and no credential file is read. Permission requests
+  from the CLI are declined unless HERMES_VIBE_ACP_PERMISSION=approve is set explicitly.
+  Requires a separately installed `vibe-acp` on PATH and plugins.isolation: in_process.
+requires_hermes: ">=1.1.1"
+platforms: [linux, macos]
+tags: [model-provider, mistral, acp, subscription, streaming]
+external_dependencies:
+  - name: vibe-acp
+    check: "vibe-acp --version"
+    install: "uv tool install --python 3.14 mistral-vibe"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Launch Mistral's official vibe-acp from Hermes' ACP provider.
+#
+# Three jobs:
+# 1. Resolve the CLI: $HERMES_VIBE_ACP_BIN, then PATH, then the usual per-user install
+#    locations, so a catalog install works on any machine (nothing here is hardcoded to
+#    one home directory).
+# 2. Drop inherited Python wiring: Hermes' process may carry its own site-packages on
+#    PYTHONPATH, and vibe-acp is Python; it would import Hermes' `acp` package instead of
+#    its own (ImportError: AcceptElicitationResponse).
+# 3. Drop Mistral credentials: the CLI prefers a shell API key over the credential saved by
+#    `vibe --setup`, which would silently bill the API allowance instead of the plan's
+#    Vibe allowance.
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX
+unset MISTRAL_API_KEY MISTRAL_VIBE_API_KEY MISTRAL_BASE_URL MISTRAL_VIBE_BASE_URL
+
+if [ -n "${HERMES_VIBE_ACP_BIN:-}" ]; then
+    exec "$HERMES_VIBE_ACP_BIN" "$@"
+fi
+
+if command -v vibe-acp >/dev/null 2>&1; then
+    exec vibe-acp "$@"
+fi
+
+for candidate in \
+    "${HOME:-}/.local/bin/vibe-acp" \
+    "${HOME:-}/.local/share/uv/tools/mistral-vibe/bin/vibe-acp" \
+    "/opt/homebrew/bin/vibe-acp" \
+    "/usr/local/bin/vibe-acp"
+do
+    if [ -x "$candidate" ]; then
+        exec "$candidate" "$@"
+    fi
+done
+
+echo "vibe-acp not found. Install Mistral Vibe with:" >&2
+echo "  uv tool install --python 3.14 mistral-vibe" >&2
+echo "then run 'vibe --setup' and sign in, or point HERMES_VIBE_ACP_BIN at the binary." >&2
+exit 127
