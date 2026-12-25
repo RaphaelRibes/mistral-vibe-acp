@@ -101,6 +101,18 @@ that uses this provider.** Sessions then stay in Vibe's default `accept-edits` m
 request gets a one-time approval. If you want Hermes' approvals and tools instead, use a
 provider that leaves the tools to Hermes.
 
+### Check your Mistral connectors first
+
+Vibe also gives the model every connector linked to your Mistral account. With Gmail, GitHub or
+Google Drive linked, that includes sending email, pushing and merging code, and changing files.
+
+* By default these calls need approval, so the plugin declines them.
+* With `HERMES_VIBE_ACP_PERMISSION=approve` they are approved without asking you, **including
+  sending an email**.
+
+Unlink the connectors you do not want the model to use before you set `approve`. To see what is
+linked, ask the model to list its `connector_` tool groups without calling any.
+
 ## What leaves the machine, and what is written
 
 * Prompts, the schemas of Vibe's own tools and their results (including files it reads) go from
@@ -163,7 +175,8 @@ immediately: a retry would only repeat it and spend the plan's allowance.
 
 ## Limits
 
-* Images are not sent: only the text of a message reaches Vibe.
+* Only the text of a message reaches Vibe. An attached image works when Hermes has a vision model
+  to describe it first; otherwise it is dropped.
 * Vibe's tool activity is not shown in the chat, only its text and reasoning.
 * Every turn opens a new Vibe session with the conversation as text, so Vibe does not remember
   the output of tools it ran in earlier turns.
