@@ -25,8 +25,7 @@ Packaging rules this module follows (catalog admission):
 
 * only public ``hermes_sdk`` imports, no Hermes core modules;
 * ``plugin = hermes_sdk.Plugin()`` with ``plugin.model_provider(...)``, not ``register(ctx)``;
-* permission requests fail closed (see ``client.py``), so the CLI cannot write files or run
-  commands through Hermes without an explicit opt-in;
+* Vibe's own tools are off; Hermes runs every tool call under its own approvals (``tools.py``);
 * no self-updater, no bundled binary, no credential file access.
 """
 

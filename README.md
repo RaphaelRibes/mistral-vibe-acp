@@ -1,5 +1,8 @@
 # mistral-vibe-acp
 
+> Private preview of 0.3.0. Version 0.2.0, which used Vibe's own tools, is the public one. If you
+> have 0.2.0 installed, move its folder out of `~/.hermes/plugins/model-providers` first.
+
 Mistral models as a Hermes **model provider**, driven through Mistral's own `vibe-acp` over
 ACP (stdin/stdout JSON-RPC). Use it when the model call should be made by Mistral's client
 under the account signed in with `vibe --setup`, so usage draws the signed-in plan's Vibe
@@ -9,7 +12,8 @@ as pay-as-you-go.**
 No API key is involved, no credential file is read, and this plugin ships no binary.
 
 ```
-hermes plugins install mistral-vibe-acp        # from the catalog
+gh repo clone RaphaelRibes/mistral-vibe-acp-private ~/.hermes/plugins/model-providers/mistral-vibe-acp
+hermes plugins enable mistral-vibe-acp         # then restart Hermes
 hermes chat --provider mistral-vibe-acp -m mistral-large-4-0
 hermes config set model.provider mistral-vibe-acp
 hermes config set model.default mistral-large-4-0
@@ -80,44 +84,29 @@ that the control does nothing.
 `none` is sent as Vibe's `off`, `minimal` maps to `low`, and `xhigh`/`ultra` to `max`; a level
 the model does not offer is clamped down to the nearest weaker one it does offer.
 
-## Permissions fail closed
+## Tools and approvals
 
-Vibe runs its own toolset: its edits and shell commands never pass through Hermes' approval
-system, and Hermes' own tools are not available through this provider.
+The model works with **Hermes' tools**, run by Hermes under your usual approval settings. Vibe runs
+nothing itself:
 
-By default the plugin therefore switches every session to Vibe's `ask` mode, in which edits and
-commands need approval, and declines each request. Reading files and commands Vibe itself
-classes as read-only, such as `ls`, still run. A Vibe build without an `ask` mode is refused
-before any prompt is sent. "Always allow" rules you saved in Vibe yourself still apply.
+1. The plugin lists the request's Hermes tools to Vibe through a small MCP server (`tool_list.py`)
+   that can only list them.
+2. When the model calls one, Vibe announces the name and arguments and asks permission. The plugin
+   declines, stops the Vibe turn and gives the call to Hermes.
+3. Hermes approves or refuses it as for any provider, runs it, and sends the result in the next call.
 
-To let Vibe edit files and run commands, add this line to `~/.hermes/.env` and restart Hermes:
+Vibe's own shell, file and web tools are switched off for these sessions, as are its subagents,
+background processes and the connectors of your Mistral account (Gmail, GitHub, Google Drive).
+Sessions also run in Vibe's `ask` mode with every request declined; a Vibe build without that mode is
+refused before any prompt is sent. These settings go through the child's environment, so `vibe` on
+its own behaves as before.
 
-```
-HERMES_VIBE_ACP_PERMISSION=approve
-```
-
-**This approves every request without asking you, in every chat, cron job and messaging session
-that uses this provider.** Sessions then stay in Vibe's default `accept-edits` mode and each
-request gets a one-time approval. If you want Hermes' approvals and tools instead, use a
-provider that leaves the tools to Hermes.
-
-### Check your Mistral connectors first
-
-Vibe also gives the model every connector linked to your Mistral account. With Gmail, GitHub or
-Google Drive linked, that includes sending email, pushing and merging code, and changing files.
-
-* By default these calls need approval, so the plugin declines them.
-* With `HERMES_VIBE_ACP_PERMISSION=approve` they are approved without asking you, **including
-  sending an email**.
-
-Unlink the connectors you do not want the model to use before you set `approve`. To see what is
-linked, ask the model to list its `connector_` tool groups without calling any.
+`HERMES_VIBE_ACP_PERMISSION` from 0.2.0 has no effect any more: nothing is approved automatically.
 
 ## What leaves the machine, and what is written
 
-* Prompts, the schemas of Vibe's own tools and their results (including files it reads) go from
-  the `vibe-acp` child to Mistral's API under your signed-in account. Nothing else in Hermes is contacted by this
-  plugin: no telemetry, no usage reporting, no update check.
+* Prompts, tool schemas and tool results go from the `vibe-acp` child to Mistral's API under your
+  signed-in account. The plugin itself makes no network call: no telemetry, no update check.
 * The child environment is your process environment minus Python wiring (`PYTHONPATH`,
   `PYTHONHOME`, `VIRTUAL_ENV`, `CONDA_PREFIX`), every `MISTRAL_*` variable (the CLI prefers a
   shell API key over the login you saved, which would bill the API allowance instead), every
@@ -125,12 +114,10 @@ linked, ask the model to list its `connector_` tool groups without calling any.
   `WHATSAPP_*` and `NOUS_*` variable, and any name ending in `_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_OAUTH` or
   `_CLIENT_SECRET`. `bin/vibe-acp-clean` repeats the Python and Mistral stripping as a second
   line of defence.
-* The plugin writes no files of its own, except the debug trace when `HERMES_VIBE_ACP_DEBUG` names
-  one. Vibe keeps its own session files under
-  its own configuration directory, exactly as when you run it by hand.
-* ACP file-system requests from the child are served only for paths inside the session working
-  directory (anything else is refused). Writes also need the approval setting above. Vibe's own
-  read tools are not limited to that directory by this plugin.
+* The plugin writes the tool list to a private temporary folder, removed when Hermes exits, and the
+  debug trace when `HERMES_VIBE_ACP_DEBUG` names a file. Vibe keeps its own session files under its
+  own configuration directory, as when you run it by hand.
+* It serves no file requests from the child.
 * Up to `HERMES_VIBE_ACP_WARM_MAX` (default 2) `vibe-acp` processes stay warm for
   `HERMES_VIBE_ACP_WARM_IDLE` seconds (default 900) after their last call, and are reused only
   for the same directory. They are terminated on idle, on process exit, and when `HERMES_VIBE_ACP_WARM=0`.
@@ -145,7 +132,6 @@ All knobs are environment variables; unset ones keep the documented default.
 | `HERMES_VIBE_ACP_ARGS` | empty | Extra argv, shlex split |
 | `HERMES_VIBE_ACP_BIN` | unset | Read by the launcher wrapper to pick the CLI |
 | `HERMES_VIBE_ACP_THINKING` | request effort | Forced thinking level |
-| `HERMES_VIBE_ACP_PERMISSION` | unset (decline) | `approve` answers permission requests |
 | `HERMES_VIBE_ACP_WARM` | `1` | `0` disables the warm process pool |
 | `HERMES_VIBE_ACP_WARM_MAX` | `2` | Idle processes kept ready |
 | `HERMES_VIBE_ACP_WARM_IDLE` | `900` | Seconds a warm process is kept |
@@ -161,7 +147,8 @@ All knobs are environment variables; unset ones keep the documented default.
 `__init__.py` declares the profile through `hermes_sdk.Plugin().model_provider(...)`:
 identity, aliases, fallback models, and the two hooks Hermes needs (`build_api_kwargs_extras`
 for the thinking level, `create_client` for the transport). `client.py` owns the process,
-the JSON-RPC session, the warm pool, streaming and the permission policy; `protocol.py` holds
+the JSON-RPC session, the warm pool, streaming and the permission policy; `tools.py` holds the hand-off of
+tool calls to Hermes; `protocol.py` holds
 prompt shaping, model selection, deadlines and chunk building. Only public
 `hermes_sdk` modules are imported, so a Hermes release cannot move a helper out from under it.
 
@@ -177,9 +164,9 @@ immediately: a retry would only repeat it and spend the plan's allowance.
 
 * Only the text of a message reaches Vibe. An attached image works when Hermes has a vision model
   to describe it first; otherwise it is dropped.
-* Vibe's tool activity is not shown in the chat, only its text and reasoning.
-* Every turn opens a new Vibe session with the conversation as text, so Vibe does not remember
-  the output of tools it ran in earlier turns.
+* Each tool step is a new Vibe turn with the whole conversation as text. Most of it is read from
+  Mistral's cache, but a step still takes a few seconds.
+* The full Hermes tool list is part of every prompt, as with any provider that supports tools.
 
 ## Verification
 

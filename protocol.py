@@ -21,21 +21,16 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
-_ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context"}
-_PROMPT_PREAMBLE = (
-    "You are being used as the active ACP agent backend for Hermes.",
-    "Use ACP capabilities to complete tasks.",
-)
+_ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "context": "Context"}
+_PROMPT_PREAMBLE = "You are the model behind Hermes, an agent that runs tools for its user."
 INITIALIZE_PARAMS = {
     "protocolVersion": 1,
-    "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+    "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
     "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
 }
 
 #: Forced thinking level; wins over everything else when set.
 THINKING_ENV = "HERMES_VIBE_ACP_THINKING"
-#: ``approve`` answers permission requests with the first allow option; anything else declines.
-PERMISSION_ENV = "HERMES_VIBE_ACP_PERMISSION"
 #: Append protocol traces to this file when set.
 DEBUG_ENV = "HERMES_VIBE_ACP_DEBUG"
 
@@ -127,11 +122,6 @@ def pick_level(effort: str, allowed: list[str]) -> str:
     return ""
 
 
-def permissions_approved() -> bool:
-    """True only when the operator opted in explicitly; declining is the default."""
-    return (os.getenv(PERMISSION_ENV) or "").strip().lower() == "approve"
-
-
 def is_transient(exc: BaseException) -> bool:
     """True when ``exc`` looks like a transport hiccup worth retrying.
 
@@ -208,32 +198,48 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
-def format_messages_as_prompt(messages: list[dict[str, Any]]) -> str:
+def _render_calls(message: dict[str, Any]) -> list[str]:
+    """The tool calls of an assistant message. Without them a result has no visible cause, and
+    the model runs the same command again."""
+    rendered = []
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        rendered.append(f"Assistant called {function.get('name')} [{call.get('id')}]:\n{function.get('arguments') or '{}'}")
+    return rendered
+
+
+def format_messages_as_prompt(messages: list[dict[str, Any]], tool_instructions: str) -> str:
     """Render the OpenAI conversation as one ACP prompt.
 
-    Deliberately no "requested model" line: the model is applied through the ACP session, and
-    a prompt-text mention makes a substituted backend model falsely self-identify as the
-    requested one.
+    The tool list comes first and the transcript only grows at its end, so consecutive calls share
+    a cached prefix. Deliberately no "requested model" line: the model is applied through the ACP
+    session, and a prompt-text mention makes a substituted backend model falsely self-identify as
+    the requested one.
     """
-    sections: list[str] = [*_PROMPT_PREAMBLE]
     transcript: list[str] = []
     for message in (m for m in messages if isinstance(m, dict)):
         role = str(message.get("role") or "unknown").strip().lower()
-        if rendered := _render_message_content(message.get("content")):
+        rendered = _render_message_content(message.get("content"))
+        if role == "tool":
+            transcript.append(f"Result of [{message.get('tool_call_id')}]:\n{rendered or '(empty)'}")
+            continue
+        if rendered:
             transcript.append(f"{_ROLE_LABELS.get(role, 'Context')}:\n{rendered}")
-    if transcript:
-        sections.append("Conversation transcript:\n\n" + "\n\n".join(transcript))
-    sections.append("Continue the conversation from the latest user request.")
-    return "\n\n".join(section.strip() for section in sections if section and section.strip())
+        transcript += _render_calls(message)
+    return "\n\n".join((
+        _PROMPT_PREAMBLE, tool_instructions, "Conversation transcript:", *transcript,
+        "End of transcript. Continue as the assistant. Calls that have a result above already ran: use the "
+        "result and do not repeat them.",
+    ))
 
 
 # -- chunk builders -----------------------------------------------------------------------
 
 
-def _delta(*, content: Any = None, reasoning: Any = None, finish_reason: Any = None):
+def _delta(*, content: Any = None, reasoning: Any = None, tool_calls: Any = None, finish_reason: Any = None):
     return SimpleNamespace(
         choices=[SimpleNamespace(index=0, delta=SimpleNamespace(
-            role="assistant", content=content, tool_calls=None,
+            role="assistant", content=content, tool_calls=tool_calls,
             reasoning_content=reasoning, reasoning=reasoning,
             refusal=None, model_extra=None,
         ), finish_reason=finish_reason)],
@@ -243,6 +249,18 @@ def _delta(*, content: Any = None, reasoning: Any = None, finish_reason: Any = N
 
 def text_chunk(text: str, model: Any, finish_reason: Any = None):
     chunk = _delta(content=text or None, finish_reason=finish_reason)
+    chunk.model = model or ""
+    return chunk
+
+
+def tool_calls(calls: list[tuple[str, str, str]]) -> list[SimpleNamespace]:
+    return [SimpleNamespace(index=index, id=call_id, type="function",
+                            function=SimpleNamespace(name=name, arguments=arguments))
+            for index, (call_id, name, arguments) in enumerate(calls)]
+
+
+def tool_calls_chunk(calls: list[tuple[str, str, str]], model: Any):
+    chunk = _delta(tool_calls=tool_calls(calls))
     chunk.model = model or ""
     return chunk
 

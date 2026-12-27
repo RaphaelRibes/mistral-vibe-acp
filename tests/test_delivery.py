@@ -6,6 +6,7 @@ Run with ``python -m unittest discover tests`` from the plugin directory; needs 
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,7 +25,7 @@ def _load():
     package.__path__ = [str(ROOT)]
     sys.modules["vibe_under_test"] = package
     modules = []
-    for name in ("protocol", "client"):
+    for name in ("protocol", "tools", "client"):
         spec = importlib.util.spec_from_file_location(f"vibe_under_test.{name}", ROOT / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
@@ -34,7 +35,7 @@ def _load():
     return modules
 
 
-wire, client = _load()
+wire, tools, client = _load()
 client._PROMPT_RETRY_BASE = 0.01
 FENCE = "`" * 3
 CALL = '<tool_call>{"id":"x","type":"function","function":{"name":"terminal","arguments":"{}"}}</tool_call>'
@@ -44,6 +45,11 @@ REPLIES = {
     "inline tag": "It parses `<tool_call>` blocks.\n\n  indented\n",
     "html": "<details><summary>s</summary>body</details>\n",
 }
+
+TERMINAL = {"type": "function", "function": {
+    "name": "terminal", "description": "Run a command.",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}
+DASHED = {"type": "function", "function": {"name": "get-info"}}
 
 
 class ClientTest(unittest.TestCase):
@@ -55,7 +61,6 @@ class ClientTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop(wire.PERMISSION_ENV, None)
 
     def acp(self, cwd=None, *flags):
         return client.VibeACPClient(command=sys.executable, args=[FAKE, *flags], acp_cwd=str(cwd or self.dir))
@@ -70,7 +75,6 @@ class ClientTest(unittest.TestCase):
     def project(self, name):
         path = self.dir / name
         path.mkdir()
-        (path / "file.txt").write_text(name)
         return path
 
     def test_reply_is_untouched(self):
@@ -85,39 +89,68 @@ class ClientTest(unittest.TestCase):
                     self.assertFalse([delta for delta in deltas if delta.tool_calls])
                     self.assertEqual(chunks[-1].usage.total_tokens, 10)
 
-    def test_prompt_does_not_ask_for_tool_call_blocks(self):
-        self.assertNotIn("<tool_call>", wire.format_messages_as_prompt([{"role": "user", "content": "hi"}]))
+    def test_calls_go_back_to_hermes(self):
+        long = 'é "q" $HOME `x`\n' * 2000
+        order = {"calls": [["mcp_hermes.terminal", {"command": long}], ["mcp_hermes.get_info", {}]]}
+        choice = self.ask(order, tools=[TERMINAL, DASHED]).choices[0]
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        got = [(call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls]
+        self.assertEqual(got, [("terminal", {"command": long}), ("get-info", {})])
+        self.assertEqual(choice.message.content, "")
 
-    def test_session_is_in_ask_mode_unless_approved(self):
-        self.assertEqual(self.text({"mode": 1}), "ask")
-        os.environ[wire.PERMISSION_ENV] = "approve"
-        self.assertEqual(self.text({"mode": 1}), "accept-edits")
+        chunks = list(self.ask(order, tools=[TERMINAL, DASHED], stream=True))
+        streamed = [call for chunk in chunks if chunk.choices for call in chunk.choices[0].delta.tool_calls or []]
+        self.assertEqual([(call.index, call.function.name) for call in streamed], [(0, "terminal"), (1, "get-info")])
+        self.assertEqual([chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1], "tool_calls")
+        self.assertEqual(chunks[-1].usage.total_tokens, 10)
+        self.assertEqual(len(client._POOL), 1)
+
+    def test_everything_else_is_declined(self):
+        os.environ["HERMES_VIBE_ACP_PERMISSION"] = "approve"  # the 0.2.0 switch: no effect any more
+        for name in ("bash", "connector_gmail.send_email", "mcp_other.terminal", "mcp_hermes.unknown"):
+            with self.subTest(name):
+                choice = self.ask({"calls": [[name, {}]]}, tools=[TERMINAL]).choices[0]
+                self.assertEqual((choice.message.content, choice.message.tool_calls), ("declined", []))
+
+    def test_session_offers_only_hermes_tools(self):
+        shown = json.loads(self.ask({"show": 1}, tools=[TERMINAL, DASHED]).choices[0].message.content)
+        self.assertEqual(shown["env"], tools.CHILD_SETTINGS)
+        server, = shown["opened"]["mcpServers"]
+        requests = [{"id": 1, "method": "tools/list"}, {"id": 2, "method": "tools/call", "params": {"name": "terminal"}}]
+        done = subprocess.run([server["command"], *server["args"]], input="\n".join(map(json.dumps, requests)),
+                              capture_output=True, text=True, timeout=20, check=True)
+        listed, called = (json.loads(line)["result"] for line in done.stdout.splitlines())
+        self.assertEqual([tool["name"] for tool in listed["tools"]], ["terminal", "get_info"])
+        self.assertTrue(called["isError"])
+        for request in ({}, {"tools": [TERMINAL], "tool_choice": "none"}):
+            shown = json.loads(self.ask({"show": 1}, **request).choices[0].message.content)
+            self.assertEqual(shown["opened"]["mcpServers"], [])
+
+    def test_names_that_collide_stay_apart(self):
+        names = ["get-info", "get_info", "get.info"]
+        toolset = tools.Toolset([{"function": {"name": name}} for name in names])
+        aliases = [tool["name"] for tool in toolset._list]
+        self.assertEqual(len(set(aliases)), 3)
+        self.assertEqual([toolset.hermes_name(f"mcp_hermes.{alias}") for alias in aliases], names)
+
+    def test_transcript_shows_which_call_gave_a_result(self):
+        prompt = wire.format_messages_as_prompt([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "function": {"name": "terminal", "arguments": '{"command": "date"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": ""}], "TOOLS")
+        self.assertIn('Assistant called terminal [c1]:\n{"command": "date"}\n\nResult of [c1]:\n(empty)', prompt)
 
     def test_no_prompt_is_sent_when_ask_mode_is_missing(self):
+        self.assertEqual(self.text({"mode": 1}), "ask")
         with self.assertRaisesRegex(RuntimeError, "offers no 'ask' mode"):
             self.text({"reply": ["x"]}, self.acp(None, "--no-ask"))
         self.assertEqual(self.acp(None, "--no-ask").list_models(), [])
 
-    def test_file_write_needs_approval(self):
-        target = self.dir / "new.txt"
-        self.assertIn("declined", self.text({"write": str(target)}))
-        self.assertFalse(target.exists())
-        os.environ[wire.PERMISSION_ENV] = "approve"
-        self.text({"write": str(target)})
-        self.assertTrue(target.exists())
-
-    def test_approval_picks_the_narrowest_grant(self):
-        os.environ[wire.PERMISSION_ENV] = "approve"
-        options = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "once", "kind": "allow_once"}]
-        self.assertEqual(self.acp()._permission_result({"options": options})["outcome"]["optionId"], "once")
-        self.assertEqual(self.acp()._permission_result({"options": [{"kind": "reject_once"}]}),
-                         {"outcome": {"outcome": "cancelled"}})
-
     def test_projects_do_not_share_a_process(self):
-        one, two = self.project("one"), self.project("two")
-        self.assertIn('"one"', self.text({"read": str(one / "file.txt")}, self.acp(one)))
-        self.assertIn("outside the session cwd", self.text({"read": str(one / "file.txt")}, self.acp(two)))
-        self.assertIn('"two"', self.text({"read": str(two / "file.txt")}, self.acp(two)))
+        self.text({"reply": ["x"]}, self.acp(self.project("one")))
+        self.text({"reply": ["x"]}, self.acp(self.project("two")))
+        self.assertEqual(len({warm.proc.pid for warm in client._POOL}), 2)
 
     def test_pool_reuses_a_process_and_drops_the_oldest(self):
         folders = [self.project(name) for name in ("one", "two", "three")]

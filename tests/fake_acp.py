@@ -1,8 +1,9 @@
 """A stand-in for ``vibe-acp``: answers the ACP calls the client makes, driven by the prompt text.
 
-The last line of the user message is a JSON object: ``reply`` (text to stream back), ``read`` or
-``write`` (a path to request through the client), ``hang``, or ``fail_once`` (a marker file: the
-first attempt streams half an answer, then fails like a dropped connection).
+The last user line starting with ``{`` is a JSON object: ``reply`` (text to stream back), ``calls``
+(functions to announce and ask permission for, as ``[name, arguments]``), ``mode``, ``hang``, or
+``fail_once`` (a marker file: the first attempt streams half an answer, then fails like a dropped
+connection). ``show`` streams back the ``session/new`` parameters and the child's settings.
 """
 
 import json
@@ -21,23 +22,41 @@ def say(text):
 
 modes = [] if "--no-ask" in sys.argv else [
     {"id": "mode", "currentValue": "accept-edits", "options": [{"value": "ask"}, {"value": "accept-edits"}]}]
-session, mode = f"session-{os.getpid()}", "accept-edits"
+session, mode, opened = f"session-{os.getpid()}", "accept-edits", {}
+
+
+def answers_until_cancelled(waiting):
+    """Read the replies to permission requests; True when the client cancelled the turn first."""
+    cancelled = False
+    while waiting:
+        answer = json.loads(sys.stdin.readline())
+        if answer.get("method") == "session/cancel":
+            cancelled = True
+        elif answer.get("id") in waiting:
+            waiting.discard(answer["id"])
+            if answer["result"]["outcome"]["outcome"] != "cancelled":
+                say("RAN")
+    return cancelled
+
+
 for line in sys.stdin:
     call = json.loads(line)
     method, params, call_id = call.get("method"), call.get("params") or {}, call.get("id")
     if method == "initialize":
         send(id=call_id, result={"protocolVersion": 1})
     elif method == "session/new":
-        mode = "accept-edits"
+        mode, opened = "accept-edits", params
         send(id=call_id, result={"sessionId": session, "configOptions": modes})
     elif method == "session/set_config_option":
         mode = params["value"]
+        send(id=call_id, result={})
+    elif method == "session/close":
         send(id=call_id, result={})
     elif method == "session/prompt" and params["sessionId"] != session:
         send(id=call_id, error={"code": -32602, "message": "unknown session"})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
-        order = json.loads(next(row for row in text.splitlines() if row.startswith("{")))
+        order = json.loads([row for row in text.splitlines() if row.startswith('{"')][-1])
         if order.get("hang"):
             continue
         if "reply" in order:
@@ -52,9 +71,19 @@ for line in sys.stdin:
                 send(id=call_id, error={"code": -32603, "message": "connection reset by peer"})
                 continue
             say("whole answer")
-        for name in ("read", "write"):
-            if name in order:
-                send(id="fs", method=f"fs/{name}_text_file", params={"path": order[name], "content": "x"})
-                answer = json.loads(sys.stdin.readline())
-                say(json.dumps(answer.get("error") or answer.get("result")))
-        send(id=call_id, result={"usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}})
+        if "show" in order:
+            say(json.dumps({"opened": opened, "env": {k: v for k, v in os.environ.items() if k.startswith("VIBE_")}}))
+        stop, waiting = "end_turn", set()
+        for number, (name, arguments) in enumerate(order.get("calls", [])):
+            effect = f"effect-{number}"
+            send(method="session/update", params={"update": {
+                "sessionUpdate": "tool_call", "toolCallId": effect, "status": "in_progress",
+                "rawInput": arguments, "_meta": {"tool_name": name}}})
+            send(id=effect, method="session/request_permission", params={
+                "toolCall": {"toolCallId": effect}, "options": [{"optionId": "yes", "kind": "allow_once"}]})
+            waiting.add(effect)
+        if waiting:
+            stop = "cancelled" if answers_until_cancelled(waiting) else "end_turn"
+            if stop == "end_turn":
+                say("declined")
+        send(id=call_id, result={"stopReason": stop, "usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}})
