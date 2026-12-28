@@ -14,6 +14,14 @@
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX
 unset MISTRAL_API_KEY MISTRAL_VIBE_API_KEY MISTRAL_BASE_URL MISTRAL_VIBE_BASE_URL
 
+# "login" is ours: the browser sign-in, usable from the Hermes app (see login.py).
+if [ "${1:-}" = login ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        exec python3 -I "$(dirname -- "$0")/../login.py" "$0"
+    fi
+    set -- --setup
+fi
+
 if [ -n "${HERMES_VIBE_ACP_BIN:-}" ]; then
     exec "$HERMES_VIBE_ACP_BIN" "$@"
 fi
@@ -35,5 +43,5 @@ done
 
 echo "vibe-acp not found. Install Mistral Vibe with:" >&2
 echo "  uv tool install --python 3.14 mistral-vibe" >&2
-echo "then run 'vibe --setup' and sign in, or point HERMES_VIBE_ACP_BIN at the binary." >&2
+echo "then sign in with 'hermes model', or point HERMES_VIBE_ACP_BIN at the binary." >&2
 exit 127

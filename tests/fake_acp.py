@@ -22,6 +22,7 @@ def say(text):
 
 modes = [] if "--no-ask" in sys.argv else [
     {"id": "mode", "currentValue": "accept-edits", "options": [{"value": "ask"}, {"value": "accept-edits"}]}]
+signed_in = "--signed-out" not in sys.argv
 session, mode, opened = f"session-{os.getpid()}", "accept-edits", {}
 
 
@@ -43,7 +44,23 @@ for line in sys.stdin:
     call = json.loads(line)
     method, params, call_id = call.get("method"), call.get("params") or {}, call.get("id")
     if method == "initialize":
-        send(id=call_id, result={"protocolVersion": 1})
+        methods = [] if "--no-browser" in sys.argv else [{"id": "browser-auth-delegated"}]
+        send(id=call_id, result={"protocolVersion": 1, "authMethods": methods})
+    elif method == "_auth/status":
+        send(id=call_id, result={"authenticated": signed_in})
+    elif method == "authenticate" and (params.get("_meta") or {}).get("action", "start") == "start":
+        send(id=call_id, result={"_meta": {"browser-auth-delegated": {
+            "attemptId": "a1", "signInUrl": "https://example.test/sign-in?id=a1"}}})
+    elif method == "authenticate" and "--expired" in sys.argv:
+        send(id=call_id, error={"code": -32602, "message": "Sign-in expired."})
+    elif method == "authenticate" and "--rate-limited" in sys.argv:
+        sys.argv.remove("--rate-limited")
+        send(id=call_id, error={"code": -32602, "message": "Browser sign-in status could not be retrieved."})
+    elif method == "authenticate":
+        signed_in = params["_meta"]["attemptId"] == "a1"
+        send(id=call_id, result={"_meta": {"browser-auth-delegated": {"attemptId": "a1", "status": "completed"}}})
+    elif method == "session/new" and not signed_in:
+        send(id=call_id, error={"code": -32000, "message": "Missing API key for mistral provider."})
     elif method == "session/new":
         mode, opened = "accept-edits", params
         send(id=call_id, result={"sessionId": session, "configOptions": modes})
@@ -72,7 +89,7 @@ for line in sys.stdin:
                 continue
             say("whole answer")
         if "show" in order:
-            say(json.dumps({"opened": opened, "env": {k: v for k, v in os.environ.items() if k.startswith("VIBE_")}}))
+            say(json.dumps({"opened": opened, "cwd": os.getcwd(), "files": os.listdir("."), "env": {k: v for k, v in os.environ.items() if k != "LC_CTYPE"}}))
         stop, waiting = "end_turn", set()
         for number, (name, arguments) in enumerate(order.get("calls", [])):
             effect = f"effect-{number}"

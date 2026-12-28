@@ -438,10 +438,9 @@ class WarmProcess:
     process leaves nothing behind for the next session to read.
     """
 
-    def __init__(self, proc: Any, cwd: str, key: tuple) -> None:
+    def __init__(self, proc: Any, key: tuple) -> None:
         self.proc = proc
-        self.cwd = cwd
-        #: Command, arguments and directory it was started with; only an equal request reuses it.
+        #: Command and arguments it was started with; only an equal request reuses it.
         self.key = key
         self.last_used = time.monotonic()
         self.inbox: queue.Queue[dict[str, Any]] = queue.Queue()

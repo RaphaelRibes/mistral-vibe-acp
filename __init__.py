@@ -5,8 +5,8 @@ sends the conversation as one prompt. Because the model request is made by Mistr
 client, usage draws the signed-in plan's Vibe allowance rather than API credits. Mistral
 support confirmed that property on 2026-11-25 (see
 https://github.com/huaxel/pi-vibe-acp/blob/main/docs/metering.md). **Coverage is not
-guaranteed by Mistral and may bill as pay-as-you-go.** No API key is involved: the credential
-is whatever ``vibe --setup`` saved, and this plugin never reads it.
+guaranteed by Mistral and may bill as pay-as-you-go.** You supply no API key: the
+credential is the one Vibe saved at sign-in, and this plugin never reads it.
 
 Two gaps in Hermes' generic ACP transport had to be closed here:
 
@@ -39,6 +39,7 @@ from typing import Any
 import hermes_sdk
 from hermes_sdk.providers import ProviderProfile
 
+from . import account
 from .client import VibeACPClient, launcher
 from .protocol import effort_from
 
@@ -69,6 +70,8 @@ _MODEL_CAPS: dict[str, dict[str, Any]] = {
 }
 
 _FETCH_TTL_SECONDS = 600.0
+#: How long Vibe gets to download the account's models when its first list is shorter than ours.
+_SHORT_LIST_SECONDS = 3.0
 _fetch_cache: tuple[float, list[str] | None] = (0.0, None)
 
 
@@ -97,6 +100,32 @@ class VibeACPProfile(ProviderProfile):
             client_kwargs["command"] = launcher()
         return VibeACPClient(**client_kwargs)
 
+    def setup_status(self, **kwargs: Any) -> dict[str, Any]:
+        """Ask Vibe whether an account is signed in. ``hermes model`` signs in and asks again."""
+        del kwargs
+        status = {"available": True, "logged_in": False, "plan": None, "login_command": [launcher(), *_login_args()]}
+        client = VibeACPClient(command=launcher(), base_url=self.base_url)
+        try:
+            status["logged_in"] = client.sign_in_status()
+            status["detail"] = "Signed in to Mistral" if status["logged_in"] else "Not signed in to Mistral"
+        except Exception as exc:
+            status["detail"] = str(exc)
+            status["available"] = "not found" not in str(exc) and "Could not start" not in str(exc)
+        finally:
+            client.close()
+        return status
+
+    def external_auth_evidence(self) -> tuple[bool, str | None]:
+        """The last status Vibe gave, without waiting for a process; unverified until the first answer."""
+        known = account.last_known(self.setup_status)
+        return bool(known), "Vibe sign-in" if known else None
+
+    def missing_credentials_hint(self) -> str:
+        return VibeACPClient.auth_required_hint
+
+    def missing_command_hint(self) -> str:
+        return VibeACPClient.missing_command_hint
+
     def fetch_models(
         self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 60.0
     ) -> list[str] | None:
@@ -109,6 +138,10 @@ class VibeACPProfile(ProviderProfile):
             client = VibeACPClient(command=launcher(), base_url=self.base_url)
             try:
                 models = client.list_models(timeout_seconds=timeout)
+                if len(models) < len(_MODELS):
+                    # Right after a first sign-in Vibe lists its built-in models until it has the account's own.
+                    time.sleep(_SHORT_LIST_SECONDS)
+                    models = client.list_models(timeout_seconds=timeout)
             finally:
                 client.close()
         except Exception:
@@ -117,6 +150,11 @@ class VibeACPProfile(ProviderProfile):
         if models:
             _fetch_cache = (time.time(), list(models))
         return models or None
+
+
+def _login_args() -> tuple[str, ...]:
+    """Our launcher's browser sign-in; a command the user chose only knows Vibe's own ``--setup``."""
+    return ("--setup",) if os.getenv("HERMES_VIBE_ACP_COMMAND") else ("login",)
 
 
 def _profile(services: hermes_sdk.ModelServices) -> ProviderProfile:
@@ -137,7 +175,7 @@ def _profile(services: hermes_sdk.ModelServices) -> ProviderProfile:
         process_args=(),
         process_command_env_vars=("HERMES_VIBE_ACP_COMMAND",),
         process_args_env_var="HERMES_VIBE_ACP_ARGS",
-        login_args=("--setup",),
+        login_args=_login_args(),
         fallback_models=_MODELS,
         # Opts this ACP transport into streaming: the client implements real chunk delivery in
         # ``create(stream=True)``, and ``_should_stream`` only lifts its ACP block for a

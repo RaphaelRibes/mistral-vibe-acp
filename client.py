@@ -9,9 +9,8 @@ Two behaviours are deliberate and documented in the README:
 * **Vibe runs nothing.** Its own tools are switched off (``tools.CHILD_SETTINGS``), every
   permission request is declined, and calls to Hermes' tools go back to Hermes, which applies its
   own approvals. ``tools.py`` explains the hand-off.
-* **The child never sees credentials.** The environment handed to ``vibe-acp`` is the
-  caller's minus Python wiring, ``MISTRAL_*`` (the CLI would prefer a shell key over the
-  login ``vibe --setup`` saved) and the common provider/bot secret names.
+* **The child gets a fixed list of variables** (``environment.py``) and nothing else, so no
+  Mistral API key can be billed instead of the plan and no provider or bot secret leaves Hermes.
 """
 
 from __future__ import annotations
@@ -30,8 +29,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from . import account
 from . import protocol as wire
-from .tools import CHILD_SETTINGS, Handoff, Toolset
+from .environment import child_env
+from .tools import CHILD_SETTINGS, Handoff, Toolset, empty_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -51,19 +52,6 @@ _POOL_ENABLED = (os.getenv("HERMES_VIBE_ACP_WARM") or "1").strip().lower() not i
 _PROMPT_RETRIES = max(1, int(os.getenv("HERMES_VIBE_ACP_RETRIES") or 4))
 #: Base seconds between retries; doubled each attempt (jittered up to 1.5x).
 _PROMPT_RETRY_BASE = float(os.getenv("HERMES_VIBE_ACP_RETRY_BASE") or 1.0)
-#: Environment the child never needs and sometimes misreads.
-_DROP_ENV = frozenset({
-    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
-    "UV_PROJECT_ENVIRONMENT", "HERMES_HOME", "HERMES_PROFILE", "HERMES_AGENT_SCOPE",
-})
-#: Prefixes dropped wholesale: the CLI would bill an API key, and bot/infra tokens are not its business.
-_DROP_ENV_PREFIXES = ("MISTRAL_", "HERMES_", "DISCORD_", "TELEGRAM_", "SLACK_", "WHATSAPP_", "NOUS_")
-#: The one ``HERMES_*`` name the launcher script itself reads.
-_KEEP_ENV = frozenset({"HERMES_VIBE_ACP_BIN"})
-#: Secret-looking names dropped by suffix (a provider key the model call must never carry).
-_SECRET_SUFFIXES = ("_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD", "_OAUTH", "_CLIENT_SECRET")
-
-
 _EVENT_KINDS = {"agent_message_chunk": "text", "agent_thought_chunk": "reasoning"}
 
 
@@ -91,21 +79,6 @@ def launcher() -> str:
         return str(packaged)
     stable = _stable_launcher()
     return str(stable) if stable.is_file() else "vibe-acp"
-
-
-def child_env() -> dict[str, str]:
-    """The caller's environment minus Python wiring, Mistral keys and provider/bot secrets, plus our Vibe settings."""
-    env: dict[str, str] = {}
-    for key, value in os.environ.items():
-        upper = key.upper()
-        if upper not in _KEEP_ENV and (
-            upper in _DROP_ENV or upper.startswith(_DROP_ENV_PREFIXES) or upper.endswith(_SECRET_SUFFIXES)
-        ):
-            continue
-        env[key] = value
-    env.setdefault("HOME", str(Path.home()))
-    env.update(CHILD_SETTINGS)
-    return env
 
 
 # Warm children live at module scope: Hermes builds a fresh client for each model call
@@ -148,7 +121,7 @@ class VibeACPClient:
     """OpenAI-client facade over one ``vibe-acp`` ACP child (pooled and streamed).
 
     Keyword arguments are the ones Hermes passes to a provider client (``api_key``,
-    ``base_url``, ``command``, ``args``, ``acp_cwd``, …); unknown keys are tolerated because
+    ``base_url``, ``command``, ``args``, …); unknown keys are tolerated because
     the core adds to that mapping over time.
     """
 
@@ -162,27 +135,24 @@ class VibeACPClient:
     label = "Mistral Vibe (ACP)"
     missing_command_hint = (
         "Install Mistral Vibe with `uv tool install --python 3.14 mistral-vibe`, "
-        "then run `vibe --setup` and sign in."
+        "then sign in with `hermes model`."
     )
-    auth_required_hint = "Run `vibe --setup` and sign in with the account that holds the plan."
+    auth_required_hint = "Sign in from the app's account settings or with `hermes model`."
 
     def __init__(
         self, *, api_key: str | None = None, base_url: str | None = None,
         default_headers: dict[str, str] | None = None, acp_command: str | None = None,
-        acp_args: list[str] | None = None, acp_cwd: str | None = None, command: str | None = None,
-        args: list[str] | None = None, process_env: Any = None, select_model: bool = True,
-        timeout_cap: float | None = None, env: dict[str, str] | None = None, **_: Any,
+        acp_args: list[str] | None = None, command: str | None = None,
+        args: list[str] | None = None, select_model: bool = True,
+        timeout_cap: float | None = None, **_: Any,
     ) -> None:
         self.api_key, self.base_url = api_key or self.placeholder_model, base_url or self.marker_base_url
         self._default_headers = dict(default_headers or {})
-        self._env = dict(env) if env else None
-        self._process_env = process_env
         self._select_model = select_model
         self._timeout_cap = timeout_cap
         self._command = acp_command or command or launcher()
         override = (os.getenv(_ARGS_ENV) or "").strip()
         self._args = list(acp_args or args or (shlex.split(override) if override else []))
-        self._acp_cwd = str(Path(acp_cwd or os.getcwd()).resolve())
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
         self.is_closed = False
         self._active_processes: set[subprocess.Popen[str]] = set()
@@ -208,14 +178,12 @@ class VibeACPClient:
             self._terminate_process(proc)
 
     def _spawn(self) -> subprocess.Popen[str]:
-        env = dict(self._env) if self._env is not None else (
-            self._process_env() if callable(self._process_env) else child_env()
-        )
+        env = {**child_env(), **CHILD_SETTINGS}
         try:
             proc = subprocess.Popen(
                 [self._command] + self._args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                cwd=self._acp_cwd, env=env,
+                cwd=empty_workspace(), env=env,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -235,13 +203,14 @@ class VibeACPClient:
         message = (err.get("message") if isinstance(err, dict) else None) or err
         text = f"Mistral Vibe (ACP) {method} failed: {message}"
         if isinstance(err, dict) and err.get("code") == _ACP_AUTH_REQUIRED:
+            account.note(False)
             return f"{text} {VibeACPClient.auth_required_hint}"
         return text
 
     def _early_exit_error(self, stderr_text: str) -> str | None:
         """A sign-in hint when the CLI died because nobody is signed in."""
         lowered = stderr_text.lower()
-        if any(marker in lowered for marker in ("not logged in", "unauthorized", "401", "no api key", "vibe --setup")):
+        if any(marker in lowered for marker in ("not logged in", "unauthorized", "401", "no api key")):
             return f"{self.label} is not signed in. {self.auth_required_hint}"
         return None
 
@@ -286,13 +255,25 @@ class VibeACPClient:
 
     # -- warm process pool -------------------------------------------------
 
+    def sign_in_status(self, *, timeout_seconds: float = 30.0) -> bool:
+        """Ask Vibe whether an account is signed in (no session, no inference)."""
+        self.is_closed = False
+        deadline = wire.ActivityDeadline(timeout_seconds)
+        warm = self._acquire_warm(deadline)
+        try:
+            answer = self._request(warm, "_auth/status", {}, deadline=deadline) or {}
+        except BaseException:
+            self._discard_warm(warm)
+            raise
+        self._release_warm(warm)
+        signed_in = bool(answer.get("authenticated"))
+        account.note(signed_in)
+        return signed_in
+
     def _acquire_warm(self, deadline: Any) -> wire.WarmProcess:
         """A started process from the pool, or a fresh one; ``initialize`` runs once.
-
-        Only a process started by the same command in the same directory is reused, so one
-        project's session never runs in, or reads files from, another's.
         """
-        key = (self._command, tuple(self._args), self._acp_cwd)
+        key = (self._command, tuple(self._args))
         while True:
             with _POOL_LOCK:
                 warm = next((entry for entry in reversed(_POOL) if entry.key == key), None)
@@ -307,7 +288,7 @@ class VibeACPClient:
                 return warm
             warm.stop()
         _ensure_reaper()
-        fresh = wire.WarmProcess(self._spawn(), self._acp_cwd, key)
+        fresh = wire.WarmProcess(self._spawn(), key)
         try:
             self._request(fresh, "initialize", wire.INITIALIZE_PARAMS, deadline=deadline)
         except Exception:
@@ -430,11 +411,12 @@ class VibeACPClient:
 
     def _new_session(self, warm: wire.WarmProcess, deadline: Any, toolset: Toolset | None) -> dict[str, Any]:
         session = self._request(
-            warm, "session/new", {"cwd": self._acp_cwd, "mcpServers": toolset.servers() if toolset else []},
+            warm, "session/new", {"cwd": empty_workspace(), "mcpServers": toolset.servers() if toolset else []},
             deadline=deadline,
         ) or {}
         if not str(session.get("sessionId") or "").strip():
             raise RuntimeError(f"{self.label} did not return a sessionId.")
+        account.note(True)
         if toolset is not None:
             self._require_ask_mode(warm, session, deadline)
         return session

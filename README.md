@@ -1,36 +1,44 @@
 # mistral-vibe-acp
 
-> Private preview of 0.3.0. Version 0.2.0, which used Vibe's own tools, is the public one. If you
-> have 0.2.0 installed, move its folder out of `~/.hermes/plugins/model-providers` first.
-
 Mistral models as a Hermes **model provider**, driven through Mistral's own `vibe-acp` over
 ACP (stdin/stdout JSON-RPC). Use it when the model call should be made by Mistral's client
-under the account signed in with `vibe --setup`, so usage draws the signed-in plan's Vibe
+under the account signed in to Vibe, so usage draws the signed-in plan's Vibe
 allowance rather than API credits. **Mistral does not guarantee that coverage and it may bill
 as pay-as-you-go.**
 
-No API key is involved, no credential file is read, and this plugin ships no binary.
+You supply no API key, the plugin reads no credential file, and it ships no binary.
 
 ```
-gh repo clone RaphaelRibes/mistral-vibe-acp-private ~/.hermes/plugins/model-providers/mistral-vibe-acp
-hermes plugins enable mistral-vibe-acp         # then restart Hermes
+hermes plugins install mistral-vibe-acp        # from the catalog, then restart Hermes
 hermes chat --provider mistral-vibe-acp -m mistral-large-4-0
 hermes config set model.provider mistral-vibe-acp
 hermes config set model.default mistral-large-4-0
 ```
 
-`hermes auth status mistral-vibe-acp` reports `logged in` when the launcher resolves; the
-credential itself is only ever Vibe's own keyring entry created by `vibe --setup`.
+## Signing in
+
+Press **Sign in** on the provider's card in the Hermes app, or run `hermes model` and pick this
+provider. Both start Vibe's own browser sign-in (`login.py`): Vibe returns a link, you approve it in
+your browser, and Vibe stores the credential itself: in your desktop keyring, or, without one, as plain
+text in `~/.vibe/.env`, readable by you only. The plugin never receives it. The link works for about 10
+minutes, on any device, and signing in replaces the account Vibe used before.
+`vibe --setup` in a terminal works too.
+
+* `hermes model` asks Vibe whether you are signed in, and asks again after the sign-in.
+* The app shows the last answer Vibe gave. It is refreshed by every model call and in the background,
+  within seconds while you are signed out. Until the first answer the sign-in is shown as unverified.
+* Models are read live from your account; the list below is used only when that fails.
 
 ## Requirements
 
 * Hermes Agent 1.1.1 or newer (public `hermes_sdk` model-provider declarations).
-* A separately installed and signed-in Mistral Vibe:
+* A separately installed Mistral Vibe:
 
   ```
   uv tool install --python 3.14 mistral-vibe
-  vibe --setup
   ```
+
+  Tested with Vibe 3.2.0 on Linux.
 
 * `plugins.isolation: in_process` (the default). A profile that builds its own process client
   cannot cross a plugin-host boundary, so under `isolation: host` this provider is refused with
@@ -107,20 +115,25 @@ its own behaves as before.
 
 * Prompts, tool schemas and tool results go from the `vibe-acp` child to Mistral's API under your
   signed-in account. The plugin itself makes no network call: no telemetry, no update check.
-* The child environment is your process environment minus Python wiring (`PYTHONPATH`,
-  `PYTHONHOME`, `VIRTUAL_ENV`, `CONDA_PREFIX`), every `MISTRAL_*` variable (the CLI prefers a
-  shell API key over the login you saved, which would bill the API allowance instead), every
-  `HERMES_*` variable except `HERMES_VIBE_ACP_BIN`, every `DISCORD_*`, `TELEGRAM_*`, `SLACK_*`,
-  `WHATSAPP_*` and `NOUS_*` variable, and any name ending in `_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_OAUTH` or
-  `_CLIENT_SECRET`. `bin/vibe-acp-clean` repeats the Python and Mistral stripping as a second
-  line of defence.
+* Vibe and the sign-in get a short list of variables and nothing else (`environment.py`): home, user,
+  shell, path, locale, time zone, terminal and temporary folder; Vibe's and the XDG folders; the session
+  bus and desktop name, needed to reach the keyring; proxy and certificate settings;
+  `HERMES_VIBE_ACP_BIN`. A proxy URL can contain a password. Provider keys and bot tokens are never
+  passed on, so a Mistral API key in your shell cannot be billed instead of the plan. The plugin adds the
+  Vibe settings that switch off Vibe's own tools.
 * The plugin writes the tool list to a private temporary folder, removed when Hermes exits, and the
   debug trace when `HERMES_VIBE_ACP_DEBUG` names a file. Vibe keeps its own session files under its
   own configuration directory, as when you run it by hand.
-* It serves no file requests from the child.
+* **Files:** the plugin serves no file requests from Vibe, and Vibe's own file tools are off. Vibe runs
+  in an empty temporary folder, not in your project, so it does not pick up the project's `AGENTS.md`,
+  Git state, `.vibe` settings or hooks by itself. Project files are read or changed only by Hermes'
+  tools, under Hermes' rules, and what they return is sent to Mistral as part of the conversation.
+  Images are not sent.
+* **Your own Vibe setup still loads.** Hooks and MCP servers you configured in `~/.vibe` start as in any
+  Vibe session, outside Hermes' approvals. The model cannot call those servers here.
 * Up to `HERMES_VIBE_ACP_WARM_MAX` (default 2) `vibe-acp` processes stay warm for
-  `HERMES_VIBE_ACP_WARM_IDLE` seconds (default 900) after their last call, and are reused only
-  for the same directory. They are terminated on idle, on process exit, and when `HERMES_VIBE_ACP_WARM=0`.
+  `HERMES_VIBE_ACP_WARM_IDLE` seconds (default 900) after their last call. They are terminated on idle,
+  on process exit, and when `HERMES_VIBE_ACP_WARM=0`.
 
 ## Configuration
 
@@ -148,7 +161,7 @@ All knobs are environment variables; unset ones keep the documented default.
 identity, aliases, fallback models, and the two hooks Hermes needs (`build_api_kwargs_extras`
 for the thinking level, `create_client` for the transport). `client.py` owns the process,
 the JSON-RPC session, the warm pool, streaming and the permission policy; `tools.py` holds the hand-off of
-tool calls to Hermes; `protocol.py` holds
+tool calls to Hermes; `login.py` and `account.py` the sign-in and its status; `protocol.py` holds
 prompt shaping, model selection, deadlines and chunk building. Only public
 `hermes_sdk` modules are imported, so a Hermes release cannot move a helper out from under it.
 

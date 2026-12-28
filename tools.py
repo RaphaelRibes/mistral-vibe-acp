@@ -35,6 +35,7 @@ CHILD_SETTINGS = {
     "VIBE_ENABLE_AUTO_APPROVE": "false",
     "VIBE_BYPASS_TOOL_PERMISSIONS": "false",
     "VIBE_DEFAULT_APPROVAL_POLICY": "ask",
+    "VIBE_INCLUDE_PROJECT_CONTEXT": "false",
 }
 
 _NO_TOOLS = "No tool is available for this request: every function you can see is disabled. Answer with text only."
@@ -51,17 +52,30 @@ _directory: Path | None = None
 _directory_lock = threading.Lock()
 
 
-def _write_list(tools: list[dict[str, Any]]) -> Path:
-    """The list as a private file, one per distinct tool set, removed when Hermes exits."""
+def _private_directory() -> Path:
+    """This process's temporary folder, readable by the user only and removed when Hermes exits."""
     global _directory
-    payload = json.dumps(tools)
     with _directory_lock:
         if _directory is None or not _directory.is_dir():
-            _directory = Path(tempfile.mkdtemp(prefix="hermes-vibe-tools-"))
+            _directory = Path(tempfile.mkdtemp(prefix="hermes-vibe-"))
             atexit.register(shutil.rmtree, _directory, ignore_errors=True)
-        path = _directory / f"{hashlib.sha256(payload.encode()).hexdigest()[:16]}.json"
-        if not path.exists():
-            path.write_text(payload, encoding="utf-8")
+        return _directory
+
+
+def empty_workspace() -> str:
+    """Where Vibe runs. It needs no project: Hermes' tools do the work, in Hermes' own directory. In the
+    real one, Vibe would read the Git state, AGENTS.md and any ``.vibe`` settings and hooks by itself."""
+    path = _private_directory() / "empty"
+    path.mkdir(exist_ok=True)
+    return str(path)
+
+
+def _write_list(tools: list[dict[str, Any]]) -> Path:
+    """The list as a file, one per distinct tool set."""
+    payload = json.dumps(tools)
+    path = _private_directory() / f"{hashlib.sha256(payload.encode()).hexdigest()[:16]}.json"
+    if not path.exists():
+        path.write_text(payload, encoding="utf-8")
     return path
 
 
